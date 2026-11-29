@@ -133,6 +133,7 @@ More: [docs/development.md](docs/development.md). Issues and pull requests are w
 
 <p align="center">
   <a href="https://github.com/PulsarDesk/pulsar-desktop">🖥️ Pulsar Desktop</a> ·
+  <a href="https://github.com/PulsarDesk/pulsar-embedded">🎮 Pulsar for PS5</a> ·
   <a href="https://github.com/PulsarDesk/relay">🛰️ Pulsar Relay</a> ·
   <a href="https://github.com/PulsarDesk/pulsar-core">🧩 pulsar-core</a> ·
   <a href="https://pulsardesk.com">🌐 pulsardesk.com</a>
