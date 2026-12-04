@@ -230,6 +230,9 @@ impl ScrollNotches {
 /// Per-peer kick handle. Notifying it causes the session task to exit cleanly.
 pub(crate) struct PeerHandle {
     pub(crate) kick: Arc<Notify>,
+    /// Control revoked: this session's input is dropped (Settings → "Start new connections
+    /// without control" seeds it; the connection list's control switch flips it).
+    pub(crate) view_only: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Managed state for the host accept loop. A fresh `Arc<HostState>` is created
@@ -285,6 +288,15 @@ struct SessionRequestPayload {
 struct PeerConnectedPayload {
     sid: u32,
     peer: String,
+    /// The session starts without control (Settings → "Start new connections without control").
+    view_only: bool,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct PeerControlPayload {
+    sid: u32,
+    view_only: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -616,7 +628,6 @@ pub async fn go_online<R: Runtime>(
     let mode = if netmode.is_empty() { cfg.network_mode } else { parse_mode(&netmode) };
 
     let unattended = cfg.unattended_access;
-    let connect_password = cfg.connect_password.clone();
 
     // ── Cancel any previous accept loop ──────────────────────────────────────
     {
@@ -631,10 +642,13 @@ pub async fn go_online<R: Runtime>(
     // deliberately NOT used as a standing credential here: the two apps disagreed, the
     // setting's own description promises "without approval", and a password the UI never
     // displays is one nobody can actually use.
-    let password = if unattended {
-        String::new()
-    } else {
+    // The one-time password can also be switched off (Settings, only while a connect
+    // password is set): none is issued then and clients use the connect password, the
+    // approval sheet or a pairing.
+    let password = if cfg.otp_active() {
         gen_password()
+    } else {
+        String::new()
     };
 
     let new_state = Arc::new(HostState {
@@ -666,7 +680,6 @@ pub async fn go_online<R: Runtime>(
     let app2 = app.clone();
     let cancel = new_state.cancel.clone();
     let state2 = new_state.clone();
-    let conn_pw = connect_password.clone();
 
     tauri::async_runtime::spawn(async move {
         loop {
@@ -683,7 +696,6 @@ pub async fn go_online<R: Runtime>(
                     };
                     let app3 = app2.clone();
                     let state3 = state2.clone();
-                    let cpw = conn_pw.clone();
                     let unatt = unattended;
 
                     tauri::async_runtime::spawn(async move {
@@ -718,6 +730,11 @@ pub async fn go_online<R: Runtime>(
                             }
                             Some(AuthVia::Paired)
                         } else {
+                            // The connect password is read per connection (like the desktop
+                            // host), so a password set or removed in Settings applies without
+                            // going offline and back — the one-time-password switch depends on
+                            // it (off only while a password exists).
+                            let cpw = load_config(&app3).connect_password;
                             approval_race(&app3, &mut sess, &state3, &peer, &cpw).await
                         };
 
@@ -729,10 +746,25 @@ pub async fn go_online<R: Runtime>(
                         // ── Assign a session ID ───────────────────────────────
                         let sid = next_sid();
                         let kick = Arc::new(Notify::new());
-                        state3.peers.lock().unwrap().insert(sid, PeerHandle { kick: kick.clone() });
+                        // "Start new connections without control" (Settings): the session's
+                        // input is dropped until the host user allows control (connection list).
+                        let view_only = Arc::new(std::sync::atomic::AtomicBool::new(
+                            load_config(&app3).start_view_only,
+                        ));
+                        state3.peers.lock().unwrap().insert(
+                            sid,
+                            PeerHandle { kick: kick.clone(), view_only: view_only.clone() },
+                        );
 
                         // Emit connected event (name not available from serve_with).
-                        let _ = app3.emit("host-peer-connected", PeerConnectedPayload { sid, peer: peer.clone() });
+                        let _ = app3.emit(
+                            "host-peer-connected",
+                            PeerConnectedPayload {
+                                sid,
+                                peer: peer.clone(),
+                                view_only: view_only.load(Ordering::Relaxed),
+                            },
+                        );
 
                         // ── Media: loopback UDP → session ─────────────────────
                         let sender = sess.sender();
@@ -921,11 +953,35 @@ pub async fn go_online<R: Runtime>(
                         let app_in = app3.clone();
                         let (in_tx, mut in_rx) =
                             tokio::sync::mpsc::unbounded_channel::<InputEvent>();
+                        let view_in = view_only.clone();
                         tauri::async_runtime::spawn(async move {
                             let mut control = ControlNotice::default();
                             let mut scroll_notches = ScrollNotches::default();
+                            // Keys / buttons injected and still down, released when control
+                            // is revoked mid-press (the matching ups are about to be dropped).
+                            let mut held = pulsar_core::input::held::HeldInput::new();
+                            let mut was_view_only = false;
                             while let Some(first) = in_rx.recv().await {
                                 let mut ev = first;
+                                // View-only: drop every input event of this session.
+                                if view_in.load(Ordering::Relaxed) {
+                                    if !was_view_only {
+                                        was_view_only = true;
+                                        for r in held.release() {
+                                            match r {
+                                                InputEvent::PointerButton { button, down } => {
+                                                    let _ = app_in.pulsar_video().host_pointer_button(button, down);
+                                                }
+                                                InputEvent::Key { code, down } => {
+                                                    let _ = app_in.pulsar_video().host_key(code, down);
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                    continue;
+                                }
+                                was_view_only = false;
                                 if matches!(
                                     ev,
                                     InputEvent::PointerButton { down: true, .. } | InputEvent::Key { down: true, .. }
@@ -937,6 +993,7 @@ pub async fn go_online<R: Runtime>(
                                     }
                                 }
                                 loop {
+                                    held.observe(&ev);
                                     match ev {
                                         InputEvent::PointerMotion { x, y } => {
                                             let _ = app_in.pulsar_video().host_pointer_abs(x, y);
@@ -1251,18 +1308,37 @@ pub struct NewPasswordResult {
     pub password: String,
 }
 
-/// Rotate the OTP and emit `host-password` with the new value.
+/// Rotate the OTP and emit `host-password` with the new value. Keeps it empty while no
+/// one-time password is in use (unattended access, or the one-time password switched off).
 ///
 /// JS: `invoke('new_password', {})` → `{password:String}`
 #[tauri::command]
 pub async fn new_password<R: Runtime>(app: AppHandle<R>) -> Result<NewPasswordResult, String> {
-    let pw = gen_password();
+    let pw = if load_config(&app).otp_active() { gen_password() } else { String::new() };
     {
         let hs = app.state::<Mutex<Arc<HostState>>>().lock().unwrap().clone();
         *hs.otp.lock().unwrap() = pw.clone();
     }
     let _ = app.emit("host-password", HostPasswordPayload { password: pw.clone() });
     Ok(NewPasswordResult { password: pw })
+}
+
+/// Bring the live one-time password in line with the config after a settings change:
+/// clear it while none is in use (`active` = core `Config::otp_active`), mint a fresh one
+/// when it comes back while hosting. Emits `host-password` so the host screen follows.
+pub(crate) fn sync_otp<R: Runtime>(app: &AppHandle<R>, active: bool) {
+    let hs = app.state::<Mutex<Arc<HostState>>>().lock().unwrap().clone();
+    let fresh = {
+        let mut g = hs.otp.lock().unwrap();
+        match pulsar_core::config::otp_store_action(active, crate::net::is_hosting(), g.is_empty()) {
+            Some(mint) => {
+                *g = if mint { gen_password() } else { String::new() };
+                g.clone()
+            }
+            None => return,
+        }
+    };
+    let _ = app.emit("host-password", HostPasswordPayload { password: fresh });
 }
 
 // ── respond_request ───────────────────────────────────────────────────────────
@@ -1294,6 +1370,24 @@ pub async fn disconnect_session<R: Runtime>(app: AppHandle<R>, sid: u32) -> Resu
     if let Some(peer) = hs.peers.lock().unwrap().get(&sid) {
         peer.kick.notify_one();
     }
+    Ok(())
+}
+
+// ── set_peer_control ──────────────────────────────────────────────────────────
+
+/// Allow or block remote control for one connected session (`sid`). Blocked = view-only:
+/// its input is dropped (anything it held is let go). Emits `host-peer-control`.
+///
+/// JS: `invoke('set_peer_control', { sid, allow })`
+#[tauri::command]
+pub async fn set_peer_control<R: Runtime>(app: AppHandle<R>, sid: u32, allow: bool) -> Result<(), String> {
+    let hs = app.state::<Mutex<Arc<HostState>>>().lock().unwrap().clone();
+    let found = hs.peers.lock().unwrap().get(&sid).map(|p| p.view_only.clone());
+    let Some(flag) = found else {
+        return Err(format!("no session {sid}"));
+    };
+    flag.store(!allow, Ordering::Relaxed);
+    let _ = app.emit("host-peer-control", PeerControlPayload { sid, view_only: !allow });
     Ok(())
 }
 

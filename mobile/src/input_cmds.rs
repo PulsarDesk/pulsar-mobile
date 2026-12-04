@@ -14,13 +14,14 @@
 //! W4-rust-input and are implemented in this file.
 //!
 //! All commands look up the per-slot `SessionSender` from `InputSenders` (managed
-//! by `client.rs`) and forward the event via `send_input_via`, exactly as
+//! by `client.rs`) and forward the event through the "Only watch" gate
+//! (`watch::send`, which drops it while the session is watch-only), exactly as
 //! `send_pointer` and `send_button` do.
 
 use tauri::{AppHandle, Manager, Runtime};
 
 use pulsar_core::input::{EmulationTarget, GamepadKind, GamepadState};
-use pulsar_core::service::{send_input_via, InputEvent};
+use pulsar_core::service::InputEvent;
 
 use crate::client::InputSenders;
 
@@ -36,7 +37,7 @@ pub async fn send_scroll<R: Runtime>(
 ) -> Result<(), String> {
     let s = app.state::<InputSenders>().0.lock().unwrap().get(&slot).cloned();
     if let Some(s) = s {
-        let _ = send_input_via(&s, &InputEvent::Scroll { dx, dy }).await;
+        let _ = crate::watch::send(slot, &s, &InputEvent::Scroll { dx, dy }).await;
     }
     Ok(())
 }
@@ -55,7 +56,7 @@ pub async fn send_key<R: Runtime>(
 ) -> Result<(), String> {
     let s = app.state::<InputSenders>().0.lock().unwrap().get(&slot).cloned();
     if let Some(s) = s {
-        let _ = send_input_via(&s, &InputEvent::Key { code, down }).await;
+        let _ = crate::watch::send(slot, &s, &InputEvent::Key { code, down }).await;
     }
     Ok(())
 }
@@ -75,7 +76,7 @@ pub async fn send_char<R: Runtime>(
     let c = ch.chars().next().ok_or("empty char")?;
     let s = app.state::<InputSenders>().0.lock().unwrap().get(&slot).cloned();
     if let Some(s) = s {
-        let _ = send_input_via(&s, &InputEvent::Char(c)).await;
+        let _ = crate::watch::send(slot, &s, &InputEvent::Char(c)).await;
     }
     Ok(())
 }
@@ -93,7 +94,7 @@ pub async fn send_pointer_rel<R: Runtime>(
 ) -> Result<(), String> {
     let s = app.state::<InputSenders>().0.lock().unwrap().get(&slot).cloned();
     if let Some(s) = s {
-        let _ = send_input_via(&s, &InputEvent::PointerRelative { dx, dy }).await;
+        let _ = crate::watch::send(slot, &s, &InputEvent::PointerRelative { dx, dy }).await;
     }
     Ok(())
 }
@@ -160,7 +161,7 @@ pub async fn send_gamepad<R: Runtime>(
     };
     let s = app.state::<InputSenders>().0.lock().unwrap().get(&slot).cloned();
     if let Some(s) = s {
-        let _ = send_input_via(&s, &event).await;
+        let _ = crate::watch::send(slot, &s, &event).await;
     }
     Ok(())
 }
@@ -182,7 +183,7 @@ pub async fn send_gamepad_disconnect<R: Runtime>(
     let event = InputEvent::GamepadDisconnect { slot: pad_idx };
     let s = app.state::<InputSenders>().0.lock().unwrap().get(&slot).cloned();
     if let Some(s) = s {
-        let _ = send_input_via(&s, &event).await;
+        let _ = crate::watch::send(slot, &s, &event).await;
     }
     Ok(())
 }

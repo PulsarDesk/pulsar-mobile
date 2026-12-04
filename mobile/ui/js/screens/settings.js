@@ -27,6 +27,7 @@ import { registerScreen }           from '../router.js';
 import { t, setLang, lang }         from '../i18n.js';
 import { theme, setTheme }          from '../theme.js';
 import { getConfig, setConfig } from '../store/config.js';
+import { otpToggle, connectPasswordPatch } from '../otp-rule.js';
 import { getPref, setPref, gamepadTarget, setGamepadTarget } from '../store/prefs.js';
 import { invoke, listen, hasTauri } from '../tauri.js';
 import { resolveFrameRate, refreshHz, resolveResolution } from './connect.js';
@@ -280,6 +281,30 @@ function buildSettingsDom(section) {
         <span class="settings-warn" id="s-cpw-warn" data-i18n="m.settings.unattendedWarn"
               style="display:none">${t('m.settings.unattendedWarn')}</span>
       </div>
+      <div class="setting" style="margin-top:14px">
+        <div>
+          <div class="lbl" data-i18n="m.settings.otp">${t('m.settings.otp')}</div>
+          <div class="settings-field-hint" data-i18n="m.settings.otpHint">${t('m.settings.otpHint')}</div>
+          <span class="settings-warn" id="s-otp-note" style="display:none"></span>
+        </div>
+        <label class="toggle" id="s-otp-label">
+          <input type="checkbox" id="s-otp" aria-label="${t('m.settings.otp')}" />
+          <span class="track"></span>
+          <span class="thumb"></span>
+        </label>
+      </div>
+      <!-- Hidden on a build without remote control (no accessibility service): moot there. -->
+      <div class="setting" id="s-start-view-row" style="margin-top:14px">
+        <div>
+          <div class="lbl" data-i18n="m.settings.startViewOnly">${t('m.settings.startViewOnly')}</div>
+          <div class="settings-field-hint" data-i18n="m.settings.startViewOnlyHint">${t('m.settings.startViewOnlyHint')}</div>
+        </div>
+        <label class="toggle">
+          <input type="checkbox" id="s-start-view" aria-label="${t('m.settings.startViewOnly')}" />
+          <span class="track"></span>
+          <span class="thumb"></span>
+        </label>
+      </div>
     </div>
 
     <!-- ── Paired devices: clients this phone (as host) trusts by key ── -->
@@ -360,6 +385,17 @@ function buildSettingsDom(section) {
         </div>
         <label class="toggle">
           <input type="checkbox" id="s-clip-sync" aria-label="${t('settings.clipboardSync')}" />
+          <span class="track"></span>
+          <span class="thumb"></span>
+        </label>
+      </div>
+      <div class="setting" style="margin-top:12px">
+        <div>
+          <div class="lbl" data-i18n="m.settings.watchOnly">${t('m.settings.watchOnly')}</div>
+          <div class="settings-field-hint" data-i18n="m.settings.watchOnlyHint">${t('m.settings.watchOnlyHint')}</div>
+        </div>
+        <label class="toggle">
+          <input type="checkbox" id="s-watch-only" aria-label="${t('m.settings.watchOnly')}" />
           <span class="track"></span>
           <span class="thumb"></span>
         </label>
@@ -513,11 +549,34 @@ function buildSettingsDom(section) {
 /** Save a config patch and show the toast. */
 async function save(patch) {
   try {
-    await setConfig(patch);
+    const cfg = await setConfig(patch);
     showToast(t('settings.savedToast'));
+    return cfg;
   } catch (e) {
     console.warn('[settings] setConfig error', e);
     showToast(t('settings.saveFailed'));
+    return null;
+  }
+}
+
+/**
+ * Reflect the one-time-password switch: unused (off, locked) with unattended access,
+ * locked on without a permanent password (another way in must exist). See otp-rule.js.
+ */
+function applyOtpUi(cfg) {
+  const el    = document.getElementById('s-otp');
+  const label = document.getElementById('s-otp-label');
+  const note  = document.getElementById('s-otp-note');
+  if (!el) return;
+  const st = otpToggle(cfg);
+  el.checked = st.on;
+  el.disabled = st.disabled;
+  if (label) label.style.opacity = st.disabled ? '0.45' : '';
+  if (note) {
+    const key = st.note === 'unattended' ? 'm.settings.otpUnattended'
+      : st.note === 'needPassword' ? 'm.settings.otpNeedPw' : '';
+    note.textContent = key ? t(key) : '';
+    note.style.display = key ? '' : 'none';
   }
 }
 
@@ -1003,18 +1062,32 @@ function wireFields(section) {
       if (unattendedEl.checked) {
         // Enabling is security-sensitive (anyone can connect unattended) — confirm first.
         confirmUnattended().then((ok) => {
-          if (ok) { save({ unattendedAccess: true }); applyUnattendedUi(true); }
+          if (ok) { save({ unattendedAccess: true }).then((c) => c && applyOtpUi(c)); applyUnattendedUi(true); }
           else { unattendedEl.checked = false; applyUnattendedUi(false); }
         });
       } else {
-        save({ unattendedAccess: false });
+        save({ unattendedAccess: false }).then((c) => c && applyOtpUi(c));
         applyUnattendedUi(false);
       }
     });
   }
   const cpwEl = document.getElementById('s-cpw');
   if (cpwEl) {
-    cpwEl.addEventListener('blur', () => save({ connectPassword: cpwEl.value.trim() }));
+    cpwEl.addEventListener('blur', async () => {
+      // Removing the password while the one-time password is off turns it back on.
+      const cur = await getConfig().catch(() => null);
+      const c = await save(connectPasswordPatch(cur, cpwEl.value.trim()));
+      if (c) applyOtpUi(c);
+    });
+  }
+  const otpEl = document.getElementById('s-otp');
+  if (otpEl) {
+    otpEl.addEventListener('change', async () => {
+      const cur = await getConfig().catch(() => null);
+      if (otpToggle(cur).disabled) { applyOtpUi(cur); return; }
+      const c = await save({ oneTimePassword: otpEl.checked });
+      if (c) applyOtpUi(c);
+    });
   }
 
   // ── Node port: save on blur (clamped to a valid u16) ──
@@ -1136,6 +1209,25 @@ function wireFields(section) {
       setPref('clipboardSync', clipSyncEl.checked);
       invoke('set_clipboard_sync', { enabled: clipSyncEl.checked }).catch(() => {});
     });
+  }
+  // "Only watch when I connect": the default for new sessions only; a live session is
+  // changed from its menu (session/watch.js).
+  const watchOnlyEl = document.getElementById('s-watch-only');
+  if (watchOnlyEl) {
+    watchOnlyEl.addEventListener('change', () => save({ watchOnly: watchOnlyEl.checked }));
+  }
+  // "Start new connections without control": new host sessions start view-only; each is
+  // allowed from the host screen's connection list. Sessions already up keep their state.
+  const startViewEl = document.getElementById('s-start-view');
+  if (startViewEl) {
+    startViewEl.addEventListener('change', () => save({ startViewOnly: startViewEl.checked }));
+  }
+  // A build without the accessibility service cannot be controlled at all: hide the switch.
+  if (hasTauri) {
+    invoke('a11y_available', {}).then((ok) => {
+      const row = document.getElementById('s-start-view-row');
+      if (row && !ok) row.style.display = 'none';
+    }).catch(() => {});
   }
   const pipLeaveEl = document.getElementById('s-pip-leave');
   if (pipLeaveEl) {
@@ -1273,6 +1365,11 @@ async function syncFieldsFromConfig() {
   if (devnameEl  && cfg.deviceName)  devnameEl.value = cfg.deviceName;
   if (unattendedEl)                { unattendedEl.checked = !!cfg.unattendedAccess; applyUnattendedUi(!!cfg.unattendedAccess); }
   if (cpwEl)                         cpwEl.value = cfg.connectPassword || '';
+  applyOtpUi(cfg);
+  const watchOnlyInit = document.getElementById('s-watch-only');
+  if (watchOnlyInit) watchOnlyInit.checked = !!cfg.watchOnly;
+  const startViewInit = document.getElementById('s-start-view');
+  if (startViewInit) startViewInit.checked = !!cfg.startViewOnly;
   // Relay auth status: "this device is authorized" once an access key is held for the
   // configured relay (the key itself stays in the backend).
   const authStateEl = document.getElementById('s-relay-auth-state');

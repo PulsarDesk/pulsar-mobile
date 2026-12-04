@@ -17,7 +17,7 @@
  *
  * Config object shape (mirrors Rust MobileConfig — §2.2):
  *   { relay, networkMode, deviceName, language, unattendedAccess,
- *     codecPref, qualityPref }
+ *     connectPassword, oneTimePassword, startViewOnly, watchOnly, codecPref, qualityPref }
  *
  * NetworkMode vocab: "auto" / "p2p-only" / "relay-only"  (kebab-case, matches Rust)
  * Language vocab:    "tr" / "en"                          (lowercase, matches Rust)
@@ -40,6 +40,9 @@ const DEFAULTS = {
   language: 'en',
   unattendedAccess: false,
   connectPassword: '',
+  oneTimePassword: true,
+  startViewOnly: false,
+  watchOnly: false,
   codecPref: 'auto',
   qualityPref: 'balanced',
   nodePort: 0,
@@ -99,6 +102,9 @@ function _normalise(raw) {
     language:         typeof raw.language === 'string'         ? raw.language         : DEFAULTS.language,
     unattendedAccess: typeof raw.unattendedAccess === 'boolean' ? raw.unattendedAccess : DEFAULTS.unattendedAccess,
     connectPassword:  typeof raw.connectPassword === 'string'  ? raw.connectPassword  : DEFAULTS.connectPassword,
+    oneTimePassword:  typeof raw.oneTimePassword === 'boolean' ? raw.oneTimePassword  : DEFAULTS.oneTimePassword,
+    startViewOnly:    typeof raw.startViewOnly === 'boolean'   ? raw.startViewOnly    : DEFAULTS.startViewOnly,
+    watchOnly:        typeof raw.watchOnly === 'boolean'       ? raw.watchOnly        : DEFAULTS.watchOnly,
     codecPref:        typeof raw.codecPref === 'string'        ? raw.codecPref        : DEFAULTS.codecPref,
     qualityPref:      typeof raw.qualityPref === 'string'      ? raw.qualityPref      : DEFAULTS.qualityPref,
     nodePort:         Number.isFinite(raw.nodePort)            ? (raw.nodePort | 0)   : DEFAULTS.nodePort,

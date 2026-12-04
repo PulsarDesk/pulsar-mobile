@@ -335,16 +335,16 @@ async fn retarget<R: Runtime>(
     if same {
         return;
     }
-    if let Some((_, _, old)) = cur.take() {
+    if let Some((old_slot, _, old)) = cur.take() {
         for (idx, p) in pads.iter_mut().filter(|(_, p)| p.live) {
             p.state = GamepadState::default();
             p.ui = PadUi::default();
             let ev = slot_event(app, *idx, p);
             // The old session may be gone already: then this fails harmlessly.
-            let _ = pulsar_core::service::send_input_via(&old, &ev).await;
+            let _ = crate::watch::send(old_slot, &old, &ev).await;
         }
         for (idx, p) in ds5.iter() {
-            ds5_let_go(&old, *idx, p).await;
+            ds5_let_go(old_slot, &old, *idx, p).await;
         }
     }
     for p in pads.values_mut() {
@@ -366,8 +366,9 @@ async fn retarget<R: Runtime>(
 }
 
 async fn send(cur: &Option<Target>, ev: &InputEvent) {
-    if let Some((_, _, s)) = cur {
-        let _ = pulsar_core::service::send_input_via(s, ev).await;
+    // Through the "Only watch" gate (watch.rs): dropped while the session is watch-only.
+    if let Some((slot, _, s)) = cur {
+        let _ = crate::watch::send(*slot, s, ev).await;
     }
 }
 
@@ -496,23 +497,23 @@ async fn ds5_forward<R: Runtime>(app: &AppHandle<R>, cur: &Option<Target>, idx: 
         p.caps_for = Some((*pane, *gen, Instant::now()));
     }
     p.pending = false;
-    if pulsar_core::service::send_input_via(sender, &ev).await.is_ok() {
+    if crate::watch::send(*pane, sender, &ev).await.unwrap_or(false) {
         p.sent = Some((what, Instant::now()));
     }
 }
 
 /// The pad stops being forwarded to `to`: let every control go there (the host's virtual
 /// pad keeps its last input) and drop its virtual pad.
-async fn ds5_let_go(to: &SessionSender, idx: u8, p: &Ds5Pad) {
+async fn ds5_let_go(slot: u8, to: &SessionSender, idx: u8, p: &Ds5Pad) {
     match p.sent {
         Some((Ds5Sent::Raw(r), _)) => {
             let ev = InputEvent::Ds5Input { slot: idx, report: crate::ds5::released(r) };
-            let _ = pulsar_core::service::send_input_via(to, &ev).await;
+            let _ = crate::watch::send(slot, to, &ev).await;
         }
         Some((Ds5Sent::Plain(_), _)) | None => {}
     }
     if p.sent.is_some() {
-        let _ = pulsar_core::service::send_input_via(to, &InputEvent::GamepadDisconnect { slot: idx }).await;
+        let _ = crate::watch::send(slot, to, &InputEvent::GamepadDisconnect { slot: idx }).await;
     }
 }
 
@@ -530,8 +531,8 @@ async fn on_ds5_event<R: Runtime>(app: &AppHandle<R>, cur: &Option<Target>, ds5:
             }
         }
         Event::Closed { pad } => {
-            if let (Some(p), Some((_, _, s))) = (ds5.remove(&pad), cur.as_ref()) {
-                ds5_let_go(s, pad, &p).await;
+            if let (Some(p), Some((slot, _, s))) = (ds5.remove(&pad), cur.as_ref()) {
+                ds5_let_go(*slot, s, pad, &p).await;
             }
         }
     }

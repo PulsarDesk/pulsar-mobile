@@ -85,6 +85,8 @@ _importOverlay.then(() => import('./session/vpad.js')).catch(() => null);
 // Android picture-in-picture ("Small window"): auto-enter on leaving the app, the overlay
 // button, overlay UI hidden while in PiP, session end when the PiP window is closed.
 _importOverlay.then(() => import('./session/pip.js')).catch(() => null);
+// "Only watch" switch for the active session (Stream section; Rust gate in src/watch.rs).
+_importOverlay.then(() => import('./session/watch.js')).catch(() => null);
 // Global connected-controller monitor (toast on connect + the "Controllers" list).
 import('./session/gamepad-monitor.js').catch(() => null);
 

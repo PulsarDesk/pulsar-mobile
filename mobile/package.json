@@ -4,7 +4,8 @@
 	"version": "0.1.0-dev.27",
 	"type": "module",
 	"scripts": {
-		"tauri": "tauri"
+		"tauri": "tauri",
+		"test": "bun test ui/js"
 	},
 	"devDependencies": {
 		"@tauri-apps/cli": "^2.12.3"

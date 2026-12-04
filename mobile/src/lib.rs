@@ -26,6 +26,7 @@ mod relay_cmds;
 mod rtp;
 mod session_cmds;
 mod trust;
+mod watch;
 
 /// Tauri entry point. On mobile the `mobile_entry_point` macro exports the
 /// symbol the generated Android/iOS shell calls; on desktop `main.rs` calls it
@@ -115,6 +116,9 @@ pub fn run() {
             // by gamepad.js's .catch) → the whole mobile gamepad feature was dead.
             input_cmds::send_gamepad,
             input_cmds::send_gamepad_disconnect,
+            // "Only watch" for one live session (watch.rs).
+            watch::set_watch_only,
+            watch::get_watch_only,
             // Physical pads are read natively (pad_feed.rs); the UI only pushes the
             // per-controller emulation choice.
             pad_feed::set_gamepad_targets,
@@ -151,6 +155,7 @@ pub fn run() {
             host::new_password,
             host::respond_request,
             host::disconnect_session,
+            host::set_peer_control,
             host::host_codecs,
             host::open_a11y_settings,
             host::a11y_enabled,

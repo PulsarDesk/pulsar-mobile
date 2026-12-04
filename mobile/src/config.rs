@@ -51,6 +51,18 @@ pub struct MobileConfig {
     pub unattended_access: bool,
     /// Optional standing connect password (empty = OTP-only).
     pub connect_password: String,
+    /// Issue a one-time password while unattended access is off (core
+    /// `Config.one_time_password`, default on). Off only with a connect password set.
+    #[serde(default = "default_true")]
+    pub one_time_password: bool,
+    /// Host: a new session starts view-only (its input dropped) until allowed on the host
+    /// screen (core `Config.start_view_only`).
+    #[serde(default)]
+    pub start_view_only: bool,
+    /// Client: a new session sends the host no input until switched off in the session
+    /// menu (core `Config.watch_only`).
+    #[serde(default)]
+    pub watch_only: bool,
     /// Preferred codec: `"auto"` / `"h265"` / `"h264"`.
     #[serde(default = "default_codec")]
     pub codec_pref: String,
@@ -68,6 +80,10 @@ pub struct MobileConfig {
     /// `Config.avatar_mode`.
     #[serde(default = "default_avatar")]
     pub avatar_mode: String,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_avatar() -> String {
@@ -104,6 +120,9 @@ impl From<&Config> for MobileConfig {
             language,
             unattended_access: c.unattended_access,
             connect_password: c.connect_password.clone(),
+            one_time_password: c.one_time_password,
+            start_view_only: c.start_view_only,
+            watch_only: c.watch_only,
             // Codec and quality are mobile-only fields not stored in core Config;
             // we default them here. W3-quality will persist them once that wave
             // adds a per-mobile config layer.
@@ -141,6 +160,9 @@ pub async fn set_config<R: Runtime>(
     language: Option<String>,
     unattended_access: Option<bool>,
     connect_password: Option<String>,
+    one_time_password: Option<bool>,
+    start_view_only: Option<bool>,
+    watch_only: Option<bool>,
     codec_pref: Option<String>,
     quality_pref: Option<String>,
     node_port: Option<u16>,
@@ -179,6 +201,18 @@ pub async fn set_config<R: Runtime>(
     if let Some(v) = connect_password {
         cfg.connect_password = v;
     }
+    if let Some(v) = one_time_password {
+        cfg.one_time_password = v;
+    }
+    // The one-time password can only be off while a connect password is set; removing the
+    // password turns it back on (the UI applies the same rule, this is the backstop).
+    cfg.enforce_otp_rule();
+    if let Some(v) = start_view_only {
+        cfg.start_view_only = v;
+    }
+    if let Some(v) = watch_only {
+        cfg.watch_only = v;
+    }
     if let Some(v) = node_port {
         cfg.node_port = v;
     }
@@ -194,6 +228,8 @@ pub async fn set_config<R: Runtime>(
     if unattended_changed {
         crate::net::apply_unattended(&app, cfg.unattended_access).await;
     }
+    // The live one-time password follows the unattended / one-time-password switches.
+    crate::host::sync_otp(&app, cfg.otp_active());
 
     let mut mc = MobileConfig::from(&cfg);
     // Preserve caller's codec/quality preferences in the returned object even
@@ -205,4 +241,25 @@ pub async fn set_config<R: Runtime>(
         mc.quality_pref = v;
     }
     Ok(mc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_time_password_round_trips_and_defaults_on() {
+        let mut core = Config::default();
+        assert!(MobileConfig::from(&core).one_time_password);
+        core.connect_password = "pw".into();
+        core.one_time_password = false;
+        let mc = MobileConfig::from(&core);
+        let json = serde_json::to_value(&mc).unwrap();
+        assert_eq!(json["oneTimePassword"], serde_json::Value::Bool(false));
+        // An object from an older UI without the field reads as on.
+        let mut obj = json.as_object().unwrap().clone();
+        obj.remove("oneTimePassword");
+        let back: MobileConfig = serde_json::from_value(serde_json::Value::Object(obj)).unwrap();
+        assert!(back.one_time_password);
+    }
 }

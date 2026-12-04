@@ -55,7 +55,7 @@ use pulsar_core::adapt::repair::{
 use pulsar_core::adapt::{self, Controller};
 use pulsar_core::service::{
     self, query_stream_caps, recv_host_auth, request_games, request_launch, request_stream,
-    send_auth, send_bye, send_data_via, send_input_via, send_totp, AuthOutcome, ClientStats, DataMsg,
+    send_auth, send_bye, send_data_via, send_totp, AuthOutcome, ClientStats, DataMsg,
     GameInfo, HostAuth, InputEvent, LossRecovery, StreamReq,
 };
 use pulsar_core::{NetworkMode, QualityPref, SessionSender, Transport};
@@ -605,7 +605,7 @@ pub async fn send_pointer<R: Runtime>(
 ) -> Result<(), String> {
     let s = app.state::<InputSenders>().0.lock().unwrap().get(&slot).cloned();
     if let Some(s) = s {
-        let _ = send_input_via(&s, &InputEvent::PointerMotion { x, y }).await;
+        let _ = crate::watch::send(slot, &s, &InputEvent::PointerMotion { x, y }).await;
     }
     Ok(())
 }
@@ -621,7 +621,7 @@ pub async fn send_button<R: Runtime>(
 ) -> Result<(), String> {
     let s = app.state::<InputSenders>().0.lock().unwrap().get(&slot).cloned();
     if let Some(s) = s {
-        let _ = send_input_via(&s, &InputEvent::PointerButton { button, down }).await;
+        let _ = crate::watch::send(slot, &s, &InputEvent::PointerButton { button, down }).await;
     }
     Ok(())
 }
@@ -1769,6 +1769,10 @@ pub async fn connect_host<R: Runtime>(
     // DualSense raw passthrough: does this host take `Ds5Input` (FEAT_DS5)? Set before the
     // sender is visible, so pad_feed never sees the session without its answer.
     crate::ds5::set_host_features(slot, &caps.features);
+    // "Only watch when I connect" (Settings): this session starts sending no input; the
+    // overlay switch changes it for this session only (watch.rs). Seeded before the sender
+    // is visible, so no input slips out first.
+    crate::watch::begin(slot, crate::config::load_config(&app).watch_only).await;
     app.state::<InputSenders>().0.lock().unwrap().insert(slot, sess.sender());
 
     // ── Push our identity to the host (name + id + avatar) ───────────────────
@@ -2756,6 +2760,8 @@ pub async fn connect_host<R: Runtime>(
             let _ = app2.pulsar_video().stop_stream(slot);
             crate::call::session_gone(&app2, crate::call::CallKey::Client(slot as u64));
             app2.state::<InputSenders>().0.lock().unwrap().remove(&slot);
+            // "Only watch" state of this session (watch.rs) goes with it.
+            crate::watch::end(slot).await;
             crate::ds5::clear_host(slot);
             app2.state::<SessionRegistry>().remove(slot);
             // W5: release the claimed display so a future reconnect can reclaim it.

@@ -462,6 +462,16 @@ body[data-mode="game"] #t-connect #recent-quick { text-align: left; }
 }
 .host-unattended-banner strong { color: var(--danger); font-size: 14px; }
 .host-unattended-banner span   { color: var(--text-muted); font-size: 12.5px; line-height: 1.45; }
+/* One-time password switched off (Settings): a neutral note in place of the OTP. */
+.host-otp-off {
+	display: flex; flex-direction: column; gap: 4px;
+	background: var(--surface-2);
+	border: 1px solid var(--border);
+	border-radius: var(--r);
+	padding: 12px 14px;
+}
+.host-otp-off strong { color: var(--text); font-size: 14px; }
+.host-otp-off span   { color: var(--text-muted); font-size: 12.5px; line-height: 1.45; }
 .statusline {
 	display: flex;
 	align-items: center;

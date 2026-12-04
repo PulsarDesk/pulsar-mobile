@@ -334,6 +334,11 @@ pub(crate) async fn announce_as_host<R: Runtime>(
 /// `stop_announcing`): the beacon announces then, unless unattended access is on.
 static HOSTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether this device is online as a host (between `go_online` and `go_offline`).
+pub(crate) fn is_hosting() -> bool {
+    HOSTING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Settings changed the unattended switch: an online host goes silent (on) or announces
 /// again (off) at once, not at the next go_online. Desktop parity: `host::refresh_beacon`.
 pub(crate) async fn apply_unattended<R: Runtime>(app: &AppHandle<R>, unattended: bool) {

@@ -15,7 +15,8 @@
  * Events listened:
  *   host-password        { password }
  *   session-request      { reqId, peer, hasPassword }
- *   host-peer-connected  { sid, peer }
+ *   host-peer-connected  { sid, peer, viewOnly }
+ *   host-peer-control    { sid, viewOnly }   (set_peer_control: control allowed / blocked)
  *   host-peer-disconnected { sid }
  *
  * Commands called:
@@ -30,12 +31,13 @@ import { registerScreen } from '../router.js';
 import { invoke, listen, hasTauri, clipboard, share } from '../tauri.js';
 import { t } from '../i18n.js';
 import { getConfig } from '../store/config.js';
+import { otpSwitch } from '../otp-rule.js';
 import { withRelayAuth } from '../relay-auth.js';
 import { callFor, callAction, primaryAction, onCalls, callable } from '../call.js';
 
 // ── State ─────────────────────────────────────────────────────────────────────
 
-/** @type {{ sid: number, peer: string, elapsed: number }[]} */
+/** @type {{ sid: number, peer: string, elapsed: number, viewOnly: boolean }[]} */
 let activePeers = [];
 
 /** @type {{ reqId: number, peer: string, hasPassword: boolean, name?: string|null, id?: string|null } | null} */
@@ -163,14 +165,22 @@ async function showLocalIp() {
 }
 
 /** When unattended access is on the host issues no one-time password — show a
- *  warning banner in place of the OTP row (desktop SelfCard parity). */
+ *  warning banner in place of the OTP row (desktop SelfCard parity). Same when the
+ *  one-time password is switched off (Settings): a short note instead of the code. */
 async function applyUnattendedHost() {
 	let on = false;
-	try { on = !!(await getConfig()).unattendedAccess; } catch (_) {}
+	let otpOff = false;
+	try {
+		const cfg = await getConfig();
+		on = !!cfg.unattendedAccess;
+		otpOff = !on && !otpSwitch(cfg);
+	} catch (_) {}
 	const info = $('h-unattended-info');
+	const off  = $('h-otp-off-info');
 	const row  = $('h-otp-row');
 	if (info) info.style.display = on ? '' : 'none';
-	if (row)  row.style.display  = on ? 'none' : 'flex';
+	if (off)  off.style.display  = otpOff ? '' : 'none';
+	if (row)  row.style.display  = on || otpOff ? 'none' : 'flex';
 }
 
 /** Render the device ID block. */
@@ -234,8 +244,15 @@ function renderPeers() {
 			</div>
 			<div class="meta">
 				<div class="id">${p.peer}</div>
-				<div class="when">${fmtElapsed(p.elapsed)}</div>
+				<div class="when">${fmtElapsed(p.elapsed)}${p.viewOnly ? ' · ' + t('m.host.watching') : ''}</div>
 			</div>
+			${a11yAvail === false ? '' : `<button
+				class="btn btn-ghost h-ctrl-btn"
+				data-sid="${p.sid}"
+				aria-pressed="${p.viewOnly ? 'false' : 'true'}"
+				aria-label="${p.viewOnly ? t('m.host.allowControl') : t('m.host.blockControl')} — ${p.peer}"
+				style="padding:10px 14px;font-size:13px;margin-right:6px;"
+			>${p.viewOnly ? t('m.host.allowControl') : t('m.host.blockControl')}</button>`}
 			<button
 				class="btn btn-ghost h-call-btn h-call-${callFor('host', p.sid)}"
 				data-sid="${p.sid}"
@@ -259,6 +276,17 @@ function renderPeers() {
 			e.stopPropagation();
 			const sid = Number(btn.dataset.sid);
 			callAction('host', sid, primaryAction(callFor('host', sid)));
+		});
+	});
+
+	// Remote control per connection: allow / block (blocked = view-only, input dropped).
+	// Hidden on a build without the accessibility service (no control at all there).
+	listEl.querySelectorAll('.h-ctrl-btn').forEach(btn => {
+		btn.addEventListener('click', (e) => {
+			e.stopPropagation();
+			const sid = Number(btn.dataset.sid);
+			const p = activePeers.find(x => x.sid === sid);
+			if (p) setPeerControl(sid, p.viewOnly);
 		});
 	});
 
@@ -482,6 +510,19 @@ async function rotatePassword() {
 	}
 }
 
+async function setPeerControl(sid, allow) {
+	try {
+		await invoke('set_peer_control', { sid, allow });
+	} catch (_) {
+		showToast(t('m.error'));
+		return;
+	}
+	// The host-peer-control event confirms; update now so the button flips at once.
+	const p = activePeers.find(x => x.sid === sid);
+	if (p) p.viewOnly = !allow;
+	renderPeers();
+}
+
 async function kickPeer(sid) {
 	try {
 		await invoke('disconnect_session', { sid });
@@ -643,6 +684,12 @@ function buildDOM(root) {
         <div class="host-unattended-banner">
           <strong data-i18n="m.host.unattendedOn">${t('m.host.unattendedOn')}</strong>
           <span data-i18n="m.host.unattendedOnHint">${t('m.host.unattendedOnHint')}</span>
+        </div>
+      </div>
+      <div id="h-otp-off-info" style="display:none">
+        <div class="host-otp-off">
+          <strong data-i18n="m.host.otpOff">${t('m.host.otpOff')}</strong>
+          <span data-i18n="m.host.otpOffHint">${t('m.host.otpOffHint')}</span>
         </div>
       </div>
       <div id="h-otp-row" style="display:flex;align-items:center;gap:10px">
@@ -908,9 +955,12 @@ async function subscribeEvents() {
 
 	unlisteners.push(
 		await listen('host-password', (payload) => {
-			if (payload && payload.password) {
+			// An empty code = no one-time password in use any more (unattended access, or
+			// switched off in Settings): clear it and swap the row for the note.
+			if (payload && typeof payload.password === 'string') {
 				currentOtp = payload.password;
 				renderOtp();
+				if (isOnline) applyUnattendedHost();
 			}
 		})
 	);
@@ -948,9 +998,17 @@ async function subscribeEvents() {
 			if (!payload) return;
 			const sid = payload.sid;
 			if (!activePeers.find(p => p.sid === sid)) {
-				activePeers.push({ sid, peer: payload.peer || '?', elapsed: 0 });
+				activePeers.push({ sid, peer: payload.peer || '?', elapsed: 0, viewOnly: !!payload.viewOnly });
 			}
 			renderPeers();
+		})
+	);
+
+	unlisteners.push(
+		await listen('host-peer-control', (payload) => {
+			if (!payload) return;
+			const p = activePeers.find(x => x.sid === payload.sid);
+			if (p) { p.viewOnly = !!payload.viewOnly; renderPeers(); }
 		})
 	);
 
