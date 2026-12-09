@@ -51,6 +51,7 @@ import './screens/devices.js';
 // Global swipe-down-to-dismiss for every bottom sheet (app-wide, self-installing).
 import './sheet-swipe.js';
 import { startGamepadNav } from './gamepad-nav.js';
+import { isTv } from './tv.js';
 
 // W2 modules — connecting overlay + session lifecycle
 // These files are created by W2-connecting and W2-session lanes.
@@ -192,7 +193,11 @@ async function boot() {
 	// 3a. App personality (remote / game), chosen from the top-bar toggle and
 	// persisted so the app reopens in the last mode. setMode() (router) is the
 	// sole writer of body[data-mode]; restore it before the first paint settles.
-	const storedMode = getPref('appMode') === 'game' ? 'game' : 'remote';
+	// A TV (no touch, no mouse) starts in game mode — the couch interface — until the user
+	// picks a mode themselves; `body.tv` gives couch its overscan-safe margins.
+	const tv = isTv();
+	document.body.classList.toggle('tv', tv);
+	const storedMode = (getPref('appMode') ?? (tv ? 'game' : 'remote')) === 'game' ? 'game' : 'remote';
 	setMode(storedMode);
 	const modeBtn = document.getElementById('mode-toggle');
 	modeBtn?.addEventListener('click', () => {
@@ -213,6 +218,10 @@ async function boot() {
 	// indicator poll — otherwise wouldn't run until the user navigates away and
 	// back. Guarded by router (_mounted) so navigating to connect won't re-wire.
 	premount('connect');
+
+	// 3d. Couch interface (game mode's full-screen home). Lazy so a module error there
+	// can never take the classic UI down with it.
+	import('./couch/couch.js').then((m) => m.initCouch()).catch((e) => console.error('[couch] init failed', e));
 
 	// 3d. Translate the static shell (data-i18n in index.html) to the active
 	// language, and keep it in sync when the user switches language in Settings.

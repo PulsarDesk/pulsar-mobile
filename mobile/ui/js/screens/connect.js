@@ -683,6 +683,10 @@ export async function doConnect(target, slot, modeOverride, gameId) {
 			}
 			// Session UI now owns the screen → hide the connecting overlay.
 			try { cancelConnecting(false); } catch (_) {}
+			// Couch "continue playing" + play time ('' = the whole screen).
+			if (mode === 'game') {
+				import('../couch/store.js').then((c) => c.couchGameStarted(normTarget, gameId ?? '', slot)).catch(() => {});
+			}
 			// Record in history for primary slot only
 			if (slot === 0) addHistory(normTarget);
 			say('');
@@ -861,6 +865,7 @@ function mount() {
 	// W2-session (session.js) handles the full teardown; this is a safety net
 	// so that if session.js is not yet loaded the button is still unblocked.
 	listen('play-ended', (payload) => {
+		import('../couch/store.js').then((c) => c.couchGameEnded(payload ? payload.slot : 0)).catch(() => {});
 		const btn = $('connect');
 		if (btn) btn.disabled = false;
 		// Only remove in-session if this is the primary slot (slot 0) or

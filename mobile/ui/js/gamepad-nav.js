@@ -31,6 +31,16 @@ let _heldDir = null;
 let _nextMoveAt = 0;
 let _running = false;
 
+/**
+ * A full-screen layer that owns the pad while it is up (the couch interface): `root()` is
+ * where focus moves when no sheet is open, `back()` handles B (true = consumed), `bumper(d)`
+ * handles LB/RB. Set by couch/couch.js; null = the classic tabs.
+ * @type {{ root: () => Element | null, back?: () => boolean, bumper?: (d: number) => void } | null}
+ */
+let _hooks = null;
+export function setNavHooks(h) { _hooks = h; }
+const _hookRoot = () => (_hooks && _hooks.root()) || null;
+
 function _now() { return (performance && performance.now) ? performance.now() : Date.now(); }
 
 function _visible(el) {
@@ -55,6 +65,7 @@ function _focusables() {
 	// plain document query would pull their "Allow/Deny/Grant permission" buttons into
 	// the navigation and make it oscillate). Bottom nav is reached via down-at-the-end.
 	const root = _scope()
+		|| _hookRoot()
 		|| [...document.querySelectorAll('main.scroll')].find((m) => m.offsetParent !== null)
 		|| document;
 	return [...root.querySelectorAll(SEL)].filter((el) =>
@@ -69,6 +80,8 @@ function _focusables() {
 function _scrollEl() {
 	const scope = _scope();
 	if (scope) return scope.querySelector('.licenses-list, main.scroll, [data-scroll]') || scope;
+	const hr = _hookRoot();
+	if (hr) return hr.querySelector('[data-scroll]') || hr;
 	return [...document.querySelectorAll('main.scroll')].find((m) => m.offsetParent !== null)
 		|| document.scrollingElement;
 }
@@ -80,7 +93,19 @@ function _setCurrent(el) {
 	if (_current) {
 		_current.classList.add('gp-focus');
 		try { _current.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch (_) {}
+		// Lets a screen follow the pad (the couch hero shows the selected tile's game).
+		_current.dispatchEvent(new CustomEvent('gpfocus', { bubbles: true }));
 	}
+}
+
+/** Put the pad focus on `el` (a screen that re-rendered keeps its place). */
+export function padFocus(el) {
+	_setCurrent(el || null);
+}
+
+/** The element the pad focus is on (null = none). */
+export function padCurrent() {
+	return _current;
 }
 
 const _inBottomNav = (el) => !!(el && el.closest && el.closest('nav.bottom'));
@@ -91,8 +116,12 @@ function _nearest(dir, from, items) {
 	const cr = from.getBoundingClientRect();
 	const cx = cr.left + cr.width / 2, cy = cr.top + cr.height / 2;
 	let best = null, bestScore = Infinity;
+	// A `[data-navside]` block (the couch connect page's keypad) is entered only sideways: up /
+	// down from outside it skips it (Up from the ID box goes to the tabs, not the top keys).
+	const side = from.closest('[data-navside]');
 	for (const el of items) {
 		if (el === from) continue;
+		if ((dir === 'up' || dir === 'down') && el.closest('[data-navside]') && el.closest('[data-navside]') !== side) continue;
 		const r = el.getBoundingClientRect();
 		const dx = (r.left + r.width / 2) - cx;
 		const dy = (r.top + r.height / 2) - cy;
@@ -149,6 +178,7 @@ function _activate() {
 function _back() {
 	// An open popup ALWAYS wins — close it instead of navigating pages.
 	if (_closeTopPopup()) return;
+	if (_hooks && _hookRoot()) { if (_hooks.back) _hooks.back(); return; }
 	// No popup → previous bottom-nav tab.
 	const tabs = [...document.querySelectorAll('nav.bottom button')];
 	const active = tabs.findIndex((b) => b.classList.contains('on'));
@@ -185,6 +215,7 @@ function _closeTopPopup() {
 
 /** Switch bottom-nav tab by delta (−1 prev, +1 next). */
 function _tab(delta) {
+	if (_hooks && _hookRoot() && !_scope()) { if (_hooks.bumper) _hooks.bumper(delta); return; }
 	const tabs = [...document.querySelectorAll('nav.bottom button')];
 	if (!tabs.length) return;
 	let active = tabs.findIndex((b) => b.classList.contains('on'));
@@ -266,8 +297,52 @@ export function clearPadFocus() {
 	_setCurrent(null);
 }
 
+/**
+ * TV remote / keyboard: the D-pad arrives as arrow keys, OK as Enter. On the couch
+ * interface (and in its sheets) they drive the same focus model as the pad, so the white
+ * ring and the hero follow the remote. Text fields keep left/right/Enter for typing; up /
+ * down leave the field. Outside the couch the WebView's own focus handling is left alone.
+ */
+const _KEYDIR = { ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right' };
+function _onKey(e) {
+	if (document.body.classList.contains('in-session')) return;
+	if (!_hookRoot()) return; // classic UI: native behaviour
+	const el = e.target;
+	const typing = el && (/^(textarea|select)$/i.test(el.tagName) || el.isContentEditable
+		|| (el.tagName === 'INPUT' && !/^(checkbox|radio|button|range)$/i.test(el.type)));
+	const dir = _KEYDIR[e.key];
+	if (dir) {
+		// Left / right move the caret; at its end (or in an empty field) they leave the field.
+		if (typing && (dir === 'left' || dir === 'right')) {
+			const s = el.selectionStart ?? 0, en = el.selectionEnd ?? (el.value || '').length;
+			const edge = dir === 'right' ? s === en && en >= (el.value || '').length : s === en && s === 0;
+			if (!edge) return;
+		}
+		e.preventDefault();
+		if (typing) el.blur();
+		_move(dir);
+		return;
+	}
+	if ((e.key === 'Enter' || e.key === ' ') && !typing && _current) {
+		e.preventDefault();
+		_activate();
+		return;
+	}
+	if (e.key === 'Escape' || e.key === 'GoBack' || e.key === 'BrowserBack') {
+		e.preventDefault();
+		if (typing) el.blur();
+		_back();
+	}
+}
+
+/** B / Back for a caller outside this module (the Android back button on the couch). */
+export function padBack() {
+	_back();
+}
+
 export function startGamepadNav() {
 	if (_running) return;
 	_running = true;
+	document.addEventListener('keydown', _onKey, true);
 	requestAnimationFrame(_tick);
 }

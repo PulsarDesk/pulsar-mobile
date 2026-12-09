@@ -59,6 +59,23 @@ Part of the pulsar-mobile agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
   `setImmersive` in `startStreamService` / `stopStreamService`.
 - `mobile/ui/` — **static** webview UI, plain ES modules, no bundler
   (`frontendDist: "ui"`). i18n: `ui/js/i18n/{en,tr,ru,kk}.js`.
+- Couch interface (`ui/js/couch/couch.js` + `store.js`, `ui/css/couch.css`): the desktop
+  couch look (`pulsar-desktop` `CouchShell.svelte`) for game mode, on by default (`couchUi`
+  pref, Settings toggle). Tabs Home / Library / Devices / Settings (the classic `#t-settings`
+  section is moved in and back out), game page (play time, favorites, remove), library search
+  (system keyboard), connect-by-ID sheet that opens the device's games. Shown while
+  `body[data-mode=game]` and not in a stream (`body.couch` hides the classic app). Pad: the
+  `setNavHooks` in `gamepad-nav.js` (root, B back, LB/RB tabs; `gpfocus` event drives the
+  hero). Play time: `connect.js` calls `couchGameStarted` / `couchGameEnded`. Not on mobile:
+  UI sounds, the power menu, the quick menu. Untested on a device (2026-12-08).
+  Connect by ID is a couch page with a keypad (`connectHtml`, `S.connectOpen`), not a sheet.
+  Android TV: `ui/js/tv.js` `isTv()` (no coarse and no fine pointer, or a TV user agent) →
+  `body.tv` (overscan-safe couch margins) and a first launch in game mode (couch). The remote's
+  D-pad / OK / Back arrive as arrow keys / Enter / Escape → `gamepad-nav.js` `_onKey` drives the
+  couch like a pad (classic UI keeps the WebView's own focus); the Android back button reaches
+  the couch through tauri's `app` `back-button` listener, registered only while the couch has a
+  layer to close (on its home Back stays Android's). Launcher banner + touchscreen-optional:
+  `scripts/patch-android-tv.py` (release.yml, after init); leanback itself is tauri's template.
 - Client streaming loop (`client.rs` read loop): loss repair and ABR plumbing are the
   desktop client's, shared via pulsar-core (2026-11-15) — `adapt::repair::RepairTracker`
   (reorder / FEC waits before a NACK, one re-NACK, write-off after the RTT-derived window;

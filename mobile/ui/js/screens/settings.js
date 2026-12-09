@@ -411,6 +411,17 @@ function buildSettingsDom(section) {
           <span class="thumb"></span>
         </label>
       </div>
+      <div class="setting">
+        <div>
+          <div class="lbl" data-i18n="settings.couchUi">${t('settings.couchUi')}</div>
+          <div class="settings-field-hint" data-i18n="settings.couchUiDesc">${t('settings.couchUiDesc')}</div>
+        </div>
+        <label class="toggle">
+          <input type="checkbox" id="s-couch-ui" aria-label="${t('settings.couchUi')}" />
+          <span class="track"></span>
+          <span class="thumb"></span>
+        </label>
+      </div>
     </div>
 
     <!-- ── Controllers (live connected-pad list) ── -->
@@ -1229,6 +1240,9 @@ function wireFields(section) {
       if (row && !ok) row.style.display = 'none';
     }).catch(() => {});
   }
+  // Couch interface on/off: couch.js follows the pref live (the 'pulsar-prefs' event).
+  const couchUiEl = document.getElementById('s-couch-ui');
+  if (couchUiEl) couchUiEl.addEventListener('change', () => setPref('couchUi', couchUiEl.checked));
   const pipLeaveEl = document.getElementById('s-pip-leave');
   if (pipLeaveEl) {
     pipLeaveEl.addEventListener('change', () => {
@@ -1428,6 +1442,8 @@ async function syncFieldsFromConfig() {
   if (clipSyncInit)                  clipSyncInit.checked = getPref('clipboardSync') !== false;
   const pipLeaveInit = document.getElementById('s-pip-leave');
   if (pipLeaveInit)                  pipLeaveInit.checked = getPref('pipOnLeave') !== false;
+  const couchUiInit = document.getElementById('s-couch-ui');
+  if (couchUiInit)                   couchUiInit.checked = getPref('couchUi') !== false;
   const frameRateEl = document.getElementById('s-framerate');
   if (frameRateEl) {
     const fr = getPref('frameRate');

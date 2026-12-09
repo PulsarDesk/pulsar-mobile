@@ -24,6 +24,7 @@ const DEFAULTS = {
 	pipOnLeave: true,        // Android: shrink a live stream into a small window (PiP) on leaving the app (pip.js)
 	gamepadTargets: {},      // controller name → host emulation: 'auto' | 'xbox' | 'ds4'
 	ds5Passthrough: true,    // drive a USB DualSense raw for FEAT_DS5 hosts (ds5.rs)
+	couchUi: true,           // game mode opens the couch interface (couch/couch.js)
 	ringtone: 'system',      // incoming voice call: 'system' | 'classic' | 'chime' | 'pulse' | 'none' (call.js)
 };
 
@@ -64,4 +65,6 @@ export function setPref(k, v) {
 	} catch (_) {
 		/* quota / private mode — non-fatal */
 	}
+	// Screens that follow a pref live (the couch interface) listen for this.
+	try { window.dispatchEvent(new CustomEvent('pulsar-prefs', { detail: { k, v } })); } catch (_) {}
 }
