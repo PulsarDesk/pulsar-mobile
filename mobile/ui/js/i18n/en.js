@@ -521,6 +521,8 @@ export default {
 	"m.settings.ds5PassthroughHint": "A DualSense connected by USB cable reaches hosts that support it as a real DualSense: motion sensors, touchpad, adaptive triggers and lightbar. Android asks once for USB access. Over Bluetooth it stays a regular controller.",
 	"m.hostptr.notice": "The other side is using the mouse",
 	"m.input.title": "Your touches and keys do not reach the other side",
+	"m.pq.hostOld": "This connection isn't quantum-safe: the other device runs an older Pulsar. Update Pulsar there.",
+	"m.pq.clientOld": "{peer} connected with an older Pulsar: the connection isn't quantum-safe. Update Pulsar on that device.",
 	"m.input.uinput_denied": "no access to /dev/uinput on Linux (udev rule missing)",
 	"m.input.mac_accessibility": "Pulsar has no Accessibility permission on the Mac",
 	"m.input.win_elevated": "the window you tap or type into runs as administrator and Pulsar there does not",

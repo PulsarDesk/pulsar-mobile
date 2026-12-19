@@ -868,6 +868,9 @@ pub struct ConnectResult {
     /// `"direct"` or `"relay"` — the actual transport used for this session.
     pub transport: String,
     pub detail: String,
+    /// The session is post-quantum (hybrid X25519 + ML-KEM-1024, see pulsar-core `pq`);
+    /// `false` = the host runs an older Pulsar, the UI warns.
+    pub pq: bool,
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -1375,6 +1378,7 @@ pub async fn connect_host<R: Runtime>(
         .map_err(|_| "connect-timed-out".to_string())?;
 
     let mut sess = connect_result?;
+    let pq = sess.is_pq().await;
 
     // ── Phase: "transport" (real P2P / relay feedback) ───────────────────────
     let transport = sess.transport();
@@ -2793,6 +2797,7 @@ pub async fn connect_host<R: Runtime>(
         mos,
         transport: transport_s.to_string(),
         detail,
+        pq,
     })
 }
 

@@ -521,6 +521,8 @@ export default {
 	"m.settings.ds5PassthroughHint": "USB kabloyla bağlı bir DualSense, destekleyen hostlara gerçek bir DualSense olarak ulaşır: hareket sensörleri, dokunmatik yüzey, uyarlanabilir tetikler ve ışık çubuğu. Android USB erişimi için bir kez izin ister. Bluetooth ile normal bir kumanda olarak kalır.",
 	"m.hostptr.notice": "Karşı taraf fareyi kullanıyor",
 	"m.input.title": "Dokunma ve klavye karşı tarafa ulaşmıyor",
+	"m.pq.hostOld": "Bu bağlantı kuantuma dayanıklı değil: karşı cihazda eski bir Pulsar sürümü var. Oradaki Pulsar'ı güncelleyin.",
+	"m.pq.clientOld": "{peer} eski bir Pulsar sürümüyle bağlandı: bağlantı kuantuma dayanıklı değil. O cihazdaki Pulsar'ı güncelleyin.",
 	"m.input.uinput_denied": "Linux'ta /dev/uinput erişimi yok (udev kuralı eksik)",
 	"m.input.mac_accessibility": "Mac'te Pulsar'a Erişilebilirlik izni verilmemiş",
 	"m.input.win_elevated": "dokunduğun ya da yazdığın pencere yönetici olarak çalışıyor, Pulsar orada yönetici değil",

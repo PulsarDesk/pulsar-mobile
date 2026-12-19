@@ -290,6 +290,8 @@ export function updateBarMeta(result) {
 		transportPart = t('m.netpill.transportP2p');
 	}
 	barMeta.textContent = codecPart + ' · ' + transportPart;
+	// An older Pulsar on the host skipped the post-quantum upgrade: say so.
+	if (result.pq === false) toast(t('m.pq.hostOld'), 7000);
 	// Also update the net-pill to reflect the real transport
 	if (result.transport) {
 		setNetPill(result.transport);

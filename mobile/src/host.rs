@@ -290,6 +290,9 @@ struct PeerConnectedPayload {
     peer: String,
     /// The session starts without control (Settings → "Start new connections without control").
     view_only: bool,
+    /// The session was upgraded to post-quantum encryption (pulsar-core `Session::is_pq`);
+    /// `false` = the client runs an older Pulsar, the UI warns.
+    pq: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -757,12 +760,17 @@ pub async fn go_online<R: Runtime>(
                         );
 
                         // Emit connected event (name not available from serve_with).
+                        let pq = sess.is_pq().await;
+                        if !pq {
+                            log::warn!("pulsar: incoming session from {peer} is not post-quantum (older Pulsar)");
+                        }
                         let _ = app3.emit(
                             "host-peer-connected",
                             PeerConnectedPayload {
                                 sid,
                                 peer: peer.clone(),
                                 view_only: view_only.load(Ordering::Relaxed),
+                                pq,
                             },
                         );
 

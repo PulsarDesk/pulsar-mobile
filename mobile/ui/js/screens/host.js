@@ -30,6 +30,7 @@
 import { registerScreen } from '../router.js';
 import { invoke, listen, hasTauri, clipboard, share } from '../tauri.js';
 import { t } from '../i18n.js';
+import { toast } from '../toast.js';
 import { getConfig } from '../store/config.js';
 import { otpSwitch } from '../otp-rule.js';
 import { withRelayAuth } from '../relay-auth.js';
@@ -999,6 +1000,8 @@ async function subscribeEvents() {
 			const sid = payload.sid;
 			if (!activePeers.find(p => p.sid === sid)) {
 				activePeers.push({ sid, peer: payload.peer || '?', elapsed: 0, viewOnly: !!payload.viewOnly });
+				// The client runs an older Pulsar: the connection isn't post-quantum.
+				if (payload.pq === false) toast(t('m.pq.clientOld', { peer: payload.peer || '?' }), 7000);
 			}
 			renderPeers();
 		})
