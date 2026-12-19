@@ -27,7 +27,7 @@
 
 <p align="center"><img src=".github/assets/feat-m-gaming.png" alt="Game streaming: your game library, real controllers, battery shown, quality presets, live stats, Android TV" width="100%"></p>
 
-<p align="center"><img src=".github/assets/feat-m-share.png" alt="Share and stay safe: share your screen, you approve, always encrypted, passwords and 2FA, relay on the phone, 4 languages" width="100%"></p>
+<p align="center"><img src=".github/assets/feat-m-share.png" alt="Share and stay safe: share your screen, you approve, always encrypted and quantum-safe, passwords and 2FA, relay on the phone, 4 languages" width="100%"></p>
 
 <p align="center">
   <img src="docs/screenshots/connect.png" width="30%" alt="Connect">
@@ -55,8 +55,8 @@ Yes. Pulsar connects directly when it can and falls back to a relay automaticall
 </details>
 
 <details><summary><b>Is it safe?</b></summary><br>
-Every session is end-to-end encrypted. Nobody connects without the password or your approval, and you can
-disconnect anyone at any time.
+Every session is end-to-end encrypted and quantum-safe (hybrid X25519 + ML-KEM-1024 keys, ML-DSA-87 device
+identity). Nobody connects without the password or your approval, and you can disconnect anyone at any time.
 </details>
 
 <details><summary><b>Is it finished?</b></summary><br>
@@ -93,7 +93,7 @@ Tried it on another phone? A short note in an [issue](https://github.com/PulsarD
 - **Picture:** H.264 / H.265, HDR, resolution, frame rate, bitrate, presets from *Data saver* to *Low latency*,
   live stats overlay (fps, ping, loss).
 - **Share this phone:** share the screen, approve or deny, see and disconnect connected devices.
-- **Security & network:** always end-to-end encrypted; one-time password, permanent password, unattended access,
+- **Security & network:** always end-to-end encrypted and quantum-safe; one-time password, permanent password, unattended access,
   two-factor codes; direct first with relay fallback, or forced either way; your own relay, or a relay running on
   the phone.
 - **Android TV** D-pad navigation; updates itself; English, Turkish, Russian and Kazakh.
