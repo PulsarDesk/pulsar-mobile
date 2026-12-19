@@ -280,7 +280,7 @@ class GestureArgs {
     var y2: Double = 0.0
 }
 
-// App-UI language for notification strings (tr/en/ru/kk).
+// App-UI language for notification strings (tr/en/ru/kk/zh).
 @InvokeArg
 class NotifLangArgs {
     var lang: String? = null

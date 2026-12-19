@@ -10,7 +10,7 @@
  *   - Video codec segmented control (auto / h265 / h264)
  *   - Default quality segmented control (latency / balanced / quality)
  *   - Theme segmented control (Light / Dark / System) → setTheme()
- *   - Language segmented control (tr / en / ru / kk) → setLang() + set_config + <html lang> + live re-render
+ *   - Language dropdown → setLang() + set_config + <html lang> + live re-render
  *   - About / GPLv3 row
  *
  * Live re-render: all string nodes use data-i18n attributes and are refreshed
@@ -535,6 +535,7 @@ function buildSettingsDom(section) {
           <option value="en" ${lang === 'en' ? 'selected' : ''}>English</option>
           <option value="ru" ${lang === 'ru' ? 'selected' : ''}>Русский</option>
           <option value="kk" ${lang === 'kk' ? 'selected' : ''}>Қазақша</option>
+          <option value="zh" ${lang === 'zh' ? 'selected' : ''}>简体中文</option>
         </select>
       </div>
     </div>

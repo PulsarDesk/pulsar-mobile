@@ -264,7 +264,7 @@ impl<R: Runtime> PulsarVideo<R> {
     self.0.run_mobile_plugin("cancelNotifyRequest", ()).map_err(Into::into)
   }
 
-  /// Set the app-UI language used for notification strings (tr/en/ru/kk).
+  /// Set the app-UI language used for notification strings (tr/en/ru/kk/zh).
   pub fn set_notif_lang(&self, lang: &str) -> crate::Result<AttachResponse> {
     self
       .0

@@ -45,7 +45,7 @@ pub struct MobileConfig {
     pub network_mode: String,
     /// Friendly name advertised to peers.
     pub device_name: String,
-    /// UI language code: `"tr"` | `"en"` | `"ru"` | `"kk"`.
+    /// Core language code. The webview stores the exact UI language.
     pub language: String,
     /// Allow unattended access to this host.
     pub unattended_access: bool,
@@ -190,7 +190,7 @@ pub async fn set_config<R: Runtime>(
     }
     if let Some(v) = language {
         cfg.language = match v.as_str() {
-            "en" => Language::En,
+            "en" | "zh" => Language::En,
             _ => Language::Tr,
         };
     }
