@@ -39,10 +39,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use pulsar_core::input::ds5::haptics::Frame;
-use pulsar_core::input::ds5::report::{flag, SetState, STATE_LEN, USB_INPUT_LEN};
-use pulsar_core::input::ds5::wire::{Ds5Media, Ds5Report};
+use pulsar_core::input::ds5::report::{SetState, USB_INPUT_LEN};
+use pulsar_core::input::ds5::wire::Ds5Media;
 use pulsar_core::input::ds5::Ds5Features;
-use pulsar_core::input::{button, GamepadState};
 
 pub use pulsar_core::input::ds5::wire::FEAT_DS5;
 
@@ -243,125 +242,26 @@ pub fn emit(ev: Event) {
 }
 
 // ── Pure report helpers ──────────────────────────────────────────────────────
+//
+// Shared with desktop `ds5/client.rs` / `controllers.rs` in pulsar-core
+// `input::ds5::report`:
+// - `released`: `r` with every control let go (sticks centred, triggers, buttons, touch
+//   points up; motion + timestamps kept);
+// - `usb_to_state`: a USB input report (0x01) as `GamepadState` with SDL's mapping, for
+//   hosts without FEAT_DS5 while the pad is claimed;
+// - `reset_state`: triggers released and motors stopped (session end / retarget);
+// - `with_rumble`: the game's last state with the motors set, for the haptics → rumble
+//   fallback (one-shot reset-lights flag cleared).
 
-/// `r` with every control let go — sticks centred, triggers, buttons (PS / touchpad click
-/// / mute included) and both touch points up. Motion + timestamps stay as read, so the host
-/// sees a pad lying still rather than a jump. Same as desktop `ds5::client::released`.
-pub fn released(r: Ds5Report) -> Ds5Report {
-    let mut s: [u8; STATE_LEN] = r.0;
-    s[0..4].fill(0x80); // LX LY RX RY
-    s[4] = 0; // L2
-    s[5] = 0; // R2
-    s[7] = 0x08; // hat neutral, no face buttons
-    s[8] = 0; // L1 R1 L2 R2 create options L3 R3
-    s[9] = 0; // PS, touchpad click, mute (+ Edge paddles / Fn)
-    s[32] |= 0x80; // touch point 0 lifted
-    s[36] |= 0x80; // touch point 1 lifted
-    Ds5Report(s)
-}
-
-/// A DualSense USB input report (0x01) as [`GamepadState`], with SDL's mapping (cross = A,
-/// circle = B, square = X, triangle = Y, create = BACK, options = START, PS = GUIDE) — for
-/// hosts without FEAT_DS5 while the pad is claimed. Same as desktop
-/// `controllers::ds5_usb_to_state`.
-pub fn usb_to_state(r: &[u8; USB_INPUT_LEN]) -> GamepadState {
-    let mut st = GamepadState::default();
-    let axis = |v: u8| ((v as i32 - 128) * 256).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-    st.left_x = axis(r[1]);
-    st.left_y = axis(r[2]).saturating_neg();
-    st.right_x = axis(r[3]);
-    st.right_y = axis(r[4]).saturating_neg();
-    st.left_trigger = r[5];
-    st.right_trigger = r[6];
-    let (b0, b1, b2) = (r[8], r[9], r[10]);
-    let hat = b0 & 0x0F;
-    st.set(button::DPAD_UP, matches!(hat, 7 | 0 | 1));
-    st.set(button::DPAD_RIGHT, matches!(hat, 1..=3));
-    st.set(button::DPAD_DOWN, matches!(hat, 3..=5));
-    st.set(button::DPAD_LEFT, matches!(hat, 5..=7));
-    st.set(button::X, b0 & 0x10 != 0);
-    st.set(button::A, b0 & 0x20 != 0);
-    st.set(button::B, b0 & 0x40 != 0);
-    st.set(button::Y, b0 & 0x80 != 0);
-    st.set(button::LB, b1 & 0x01 != 0);
-    st.set(button::RB, b1 & 0x02 != 0);
-    st.set(button::BACK, b1 & 0x10 != 0);
-    st.set(button::START, b1 & 0x20 != 0);
-    st.set(button::L3, b1 & 0x40 != 0);
-    st.set(button::R3, b1 & 0x80 != 0);
-    st.set(button::GUIDE, b2 & 0x01 != 0);
-    st
-}
-
-/// A state that releases both adaptive triggers and stops the motors (session end /
-/// retarget). Desktop `triggers_off` plus rumble 0.
-pub fn reset_state() -> SetState {
-    let mut s = SetState::default();
-    s.0[0] = flag::B0_RIGHT_TRIGGER | flag::B0_LEFT_TRIGGER;
-    s.0[10] = 0x05;
-    s.0[21] = 0x05;
-    s.set_rumble(0, 0);
-    s
-}
-
-/// The game's last state with the rumble motors set to `(heavy, light)`, for the haptics →
-/// rumble fallback. One-shot flags (reset lights) are cleared so re-sending the state does
-/// not replay them.
-pub fn with_rumble(game: Option<SetState>, heavy: u8, light: u8) -> SetState {
-    let mut s = game.unwrap_or_default();
-    s.0[1] &= !flag::B1_RESET_LIGHTS;
-    s.set_rumble(heavy, light);
-    s
-}
+// `reset_state` / `with_rumble` are used by the Android-only pad drivers (ds5_usb.rs).
+#[cfg_attr(not(target_os = "android"), allow(unused_imports))]
+pub use pulsar_core::input::ds5::report::{
+    released, reset_state, usb_report_to_gamepad_state as usb_to_state, with_rumble,
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn released_report_lets_every_control_go() {
-        let mut s = [0u8; STATE_LEN];
-        s[0..4].copy_from_slice(&[0x00, 0xff, 0x10, 0xe0]);
-        s[4] = 0xff;
-        s[5] = 0x80;
-        s[6] = 0x42;
-        s[7] = 0x20 | 0x02;
-        s[8] = 0x03;
-        s[9] = 0x01;
-        s[15] = 0x55;
-        s[32] = 0x05;
-        s[36] = 0x86;
-        let r = released(Ds5Report(s)).0;
-        assert_eq!(&r[0..4], &[0x80; 4]);
-        assert_eq!((r[4], r[5]), (0, 0));
-        assert_eq!(r[7], 0x08);
-        assert_eq!((r[8], r[9]), (0, 0));
-        assert_eq!(r[32] & 0x80, 0x80);
-        assert_eq!(r[36], 0x86);
-        assert_eq!((r[6], r[15]), (0x42, 0x55), "counter + motion untouched");
-    }
-
-    #[test]
-    fn usb_report_maps_like_sdl() {
-        let mut r = [0u8; USB_INPUT_LEN];
-        r[0] = 0x01;
-        r[1..5].copy_from_slice(&[128, 0, 255, 128]);
-        r[5] = 10;
-        r[6] = 200;
-        r[8] = 0x20 | 0x02; // cross + d-pad right
-        r[9] = 0x20; // options
-        r[10] = 0x01; // PS
-        let st = usb_to_state(&r);
-        assert_eq!(st.left_x, 0);
-        assert!(st.left_y > 30_000, "stick pushed up = up-positive");
-        assert!(st.right_x > 30_000);
-        assert_eq!((st.left_trigger, st.right_trigger), (10, 200));
-        assert!(st.is_pressed(button::A) && st.is_pressed(button::DPAD_RIGHT));
-        assert!(st.is_pressed(button::START) && st.is_pressed(button::GUIDE));
-        assert!(!st.is_pressed(button::DPAD_UP) && !st.is_pressed(button::B));
-        r[8] = 0x08;
-        assert_eq!(usb_to_state(&r).buttons & (button::DPAD_UP | button::DPAD_DOWN), 0);
-    }
 
     #[test]
     fn host_registry_and_routing_gate() {
@@ -373,17 +273,5 @@ mod tests {
         set_host_features(7, &[FEAT_DS5.into()]);
         clear_host(7);
         assert!(!host_takes_raw(7));
-    }
-
-    #[test]
-    fn reset_and_rumble_states() {
-        let r = reset_state();
-        assert!(r.has_triggers());
-        assert_eq!(r.rumble(), Some((0, 0)));
-        let mut game = SetState::default();
-        game.0[1] = flag::B1_LED_COLOR | flag::B1_RESET_LIGHTS;
-        let s = with_rumble(Some(game), 200, 40);
-        assert_eq!(s.rumble(), Some((200, 40)));
-        assert_eq!(s.0[1], flag::B1_LED_COLOR, "lightbar kept, reset dropped");
     }
 }
