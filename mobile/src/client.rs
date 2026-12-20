@@ -541,46 +541,24 @@ fn restream_controller(acfg: adapt::Config) -> Controller {
 /// uncompressed) only on a LAN the probe measured with plenty of room and a host that can send
 /// it; High Opus (320 kb/s) once the probe saw a few Mbit/s, or on a LAN without a probe;
 /// Standard (128 kb/s) otherwise.
+///
+/// `pulsar_core::audio::auto_quality` without the Wi-Fi guard (the app has no Wi-Fi flag
+/// from Android yet): Raw is still picked on a roomy Wi-Fi LAN.
 fn auto_audio_quality(
     probe_kbps: Option<u32>,
     path: pulsar_core::netpath::PathClass,
     host_raw: bool,
 ) -> pulsar_core::audio::AudioQuality {
-    use pulsar_core::audio::AudioQuality;
-    use pulsar_core::netpath::PathClass;
-    match probe_kbps {
-        Some(k) if host_raw && path == PathClass::Lan && k >= 15_000 => AudioQuality::Raw,
-        Some(k) if k >= 3_000 => AudioQuality::High,
-        None if path == PathClass::Lan => AudioQuality::High,
-        _ => AudioQuality::Standard,
-    }
+    pulsar_core::audio::auto_quality(probe_kbps, path, host_raw, false)
 }
 
-/// A Settings pick: what to ask the host for (the desktop client's `audio_quality_for`).
-/// `raw` falls back to High on a host that can't send it; anything else (incl. `auto`) takes
-/// the [`auto_audio_quality`] pick.
-fn audio_quality_for(
-    pref: &str,
-    auto: pulsar_core::audio::AudioQuality,
-    host_raw: bool,
-) -> pulsar_core::audio::AudioQuality {
-    use pulsar_core::audio::AudioQuality;
-    match pref {
-        "standard" => AudioQuality::Standard,
-        "high" => AudioQuality::High,
-        "raw" if host_raw => AudioQuality::Raw,
-        "raw" => AudioQuality::High,
-        _ => auto,
-    }
-}
+// A Settings pick: what to ask the host for (shared with the desktop client).
+// `raw` falls back to High on a host that can't send it; anything else (incl. `auto`) takes
+// the `auto_audio_quality` pick.
+use pulsar_core::audio::quality_for as audio_quality_for;
 
-/// Halve an L16 payload (16-bit big-endian samples) in place: the concealment of a lost packet.
-fn halve_l16(pcm: &mut [u8]) {
-    for b in pcm.chunks_exact_mut(2) {
-        let v = i16::from_be_bytes([b[0], b[1]]) / 2;
-        b.copy_from_slice(&v.to_be_bytes());
-    }
-}
+// Halve an L16 payload (16-bit big-endian samples) in place: the concealment of a lost packet.
+use pulsar_core::audio::halve_l16;
 /// After a stream re-request that rebuilds the host's encoder (a new size / fps), the next
 /// windows' loss is that rebuild gap, not congestion: the controller skips them (desktop
 /// hold.rs does the same).

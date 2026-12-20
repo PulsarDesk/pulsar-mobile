@@ -46,36 +46,11 @@ pub enum Codec {
 /// Strictness matters here: one structurally-invalid "opus packet" reaching Android's
 /// `c2.android.opus.decoder` is a FATAL codec error (OPUS_INVALID_PACKET → C2 err 14),
 /// so padding bytes must be stripped and non-RTP datagrams rejected.
+///
+/// Padding: the last byte is the pad count, including itself, so a count of 0 is rejected
+/// (`pulsar_core::service::media::rtp_audio_strict`).
 pub fn rtp_payload(pkt: &[u8]) -> Option<&[u8]> {
-    if pkt.len() < 12 {
-        return None;
-    }
-    if pkt[0] >> 6 != 2 {
-        return None; // not RTP version 2
-    }
-    let cc = (pkt[0] & 0x0F) as usize;
-    let ext = pkt[0] & 0x10 != 0;
-    let mut off = 12 + cc * 4;
-    if ext {
-        if pkt.len() < off + 4 {
-            return None;
-        }
-        let words = u16::from_be_bytes([pkt[off + 2], pkt[off + 3]]) as usize;
-        off += 4 + words * 4;
-    }
-    // Padding (P bit): the last byte is the pad count, including itself.
-    let mut end = pkt.len();
-    if pkt[0] & 0x20 != 0 {
-        let pad = pkt[end - 1] as usize;
-        if pad == 0 || pad > end.saturating_sub(off) {
-            return None;
-        }
-        end -= pad;
-    }
-    if end <= off {
-        return None;
-    }
-    Some(&pkt[off..end])
+    pulsar_core::service::media::rtp_audio_strict(pkt).map(|(_, _, payload)| payload)
 }
 
 /// Reassembles RTP video payloads into whole access units.
