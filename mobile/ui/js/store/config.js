@@ -13,7 +13,7 @@
  *   deviceName()     → String               — friendly device name
  *   codec()          → String               — "auto" | "h265" | "h264"
  *   quality()        → String               — "latency" | "balanced" | "quality"
- *   language()       → String               — "en" | "tr" | "ru" | "kk"
+ *   language()       → String               — "en" | "tr" | "ru" | "kk" | "zh"
  *
  * Config object shape (mirrors Rust MobileConfig — §2.2):
  *   { relay, networkMode, deviceName, language, unattendedAccess,

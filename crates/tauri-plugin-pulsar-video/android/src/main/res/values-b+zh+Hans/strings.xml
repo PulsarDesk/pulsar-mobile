@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="pulsar_a11y_desc">仅在共享屏幕期间，允许连接到 Pulsar 的设备远程操作此手机（点按和滑动）。</string>
+</resources>

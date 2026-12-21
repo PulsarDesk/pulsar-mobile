@@ -1519,7 +1519,7 @@ pub async fn request_overlay<R: Runtime>(app: AppHandle<R>) -> Result<bool, Stri
     Ok(app.pulsar_video().request_overlay().map(|r| r.ok).unwrap_or(false))
 }
 
-/// Push the app-UI language (tr/en/ru/kk) down to the Android layer so notification
+/// Push the app-UI language (tr/en/ru/kk/zh) down to the Android layer so notification
 /// strings match the in-app language instead of the device locale.
 #[tauri::command]
 pub async fn set_notif_lang<R: Runtime>(app: AppHandle<R>, lang: String) -> Result<bool, String> {

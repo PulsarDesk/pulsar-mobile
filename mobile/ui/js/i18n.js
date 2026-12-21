@@ -1,7 +1,7 @@
 /**
  * Pulsar Mobile — i18n module
  *
- * One flat key/value catalog per language (tr, en, ru, kk), split into
+ * One flat key/value catalog per language (tr, en, ru, kk, zh), split into
  * ./i18n/<lang>.js. Keys mirror the desktop catalogs (src/lib/i18n.*.ts) plus
  * mobile-only additions prefixed with "m." where a key has no desktop equivalent.
  *
@@ -10,7 +10,7 @@
  *   t('key')             → translated string
  *   t('key', { n: 5 })  → interpolates {n} placeholders
  *   setLang('ru')        → switches language, persists to localStorage
- *   lang                 → current language code ('tr' | 'en' | 'ru' | 'kk')
+ *   lang                 → current language code ('tr' | 'en' | 'ru' | 'kk' | 'zh')
  *
  * Fallback chain: catalogs[lang][key] → en[key] → key.
  * Language detection: saved choice (localStorage 'pulsar.lang.v1') → device
@@ -21,6 +21,7 @@ import tr from './i18n/tr.js';
 import en from './i18n/en.js';
 import ru from './i18n/ru.js';
 import kk from './i18n/kk.js';
+import zh from './i18n/zh.js';
 
 const LANG_KEY = 'pulsar.lang.v1';
 
@@ -39,7 +40,9 @@ function detect() {
     }
     for (const sys of list) {
       if (!sys) continue;
-      const code = String(sys).toLowerCase().split(/[-_]/)[0];
+      const [code, variant] = String(sys).toLowerCase().split(/[-_]/);
+      // Only Simplified Chinese ships. Keep looking for a match for other Chinese locales.
+      if (code === 'zh' && variant && !['hans', 'cn', 'sg'].includes(variant)) continue;
       if (LANGS.includes(code)) return code;
     }
   } catch (_) {}
@@ -47,7 +50,7 @@ function detect() {
 }
 
 /** Languages the app ships translations for. */
-export const LANGS = ['en', 'tr', 'ru', 'kk'];
+export const LANGS = ['en', 'tr', 'ru', 'kk', 'zh'];
 
 /**
  * Load the persisted language preference, falling back to detection.
@@ -72,7 +75,7 @@ export let lang = loadLang();
 // only setLang() updates it afterwards).
 if (typeof document !== 'undefined') document.documentElement.lang = lang;
 
-const catalogs = { tr, en, ru, kk };
+const catalogs = { tr, en, ru, kk, zh };
 
 // Push the active language to the Android layer so NOTIFICATION strings (incoming
 // request, screen-sharing service) match the app language, not the device locale.
