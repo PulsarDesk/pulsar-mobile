@@ -175,7 +175,7 @@ impl DocTree {
         #[cfg(unix)]
         std::fs::remove_file(&path)?;
         let room = |more: u64| match (self.free)(&self.temp) {
-            Some(free) if free.saturating_sub(SPARE) < more => {
+            Some(free) if free < SPARE.saturating_add(more) => {
                 log::warn!("docs: no room to copy a file that cannot be read in place");
                 Err(Error::from(ErrorKind::StorageFull))
             }
@@ -601,6 +601,12 @@ mod tests {
         assert_eq!(t.open("").err().unwrap().kind(), ErrorKind::StorageFull);
         t.free = |_| Some(SPARE + 1000);
         assert_eq!(all(t.open("").unwrap()).len(), 1000);
+        // Nor does one fill the phone that does not tell its size.
+        let mut app = App { dir: d.0.clone(), pipes: true, ..Default::default() };
+        app.add("unknown", "unknown", -1, &[1; 1000]);
+        let mut t = tree(&Arc::new(app), "unknown", &d);
+        t.free = |_| Some(SPARE - 1);
+        assert_eq!(t.item("").err().unwrap().kind(), ErrorKind::StorageFull);
     }
 
     #[test]
