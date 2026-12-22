@@ -304,18 +304,21 @@ pub(crate) enum AuthVia {
 /// How the host answers a `PairRequest`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PairDecision {
-    /// Trust the key now: this session proved a password (or is already paired).
+    /// Trust the key now: this session proved a password and has control, or is still paired.
     Accept,
     /// Ask the phone's user on a pairing sheet first.
     AskOperator,
 }
 
 /// Pairing is never silent: Allow on the CONNECT sheet did not consent to permanent trust,
-/// and unattended access proved nothing in this session.
-pub(crate) fn pair_decision(via: AuthVia) -> PairDecision {
+/// and unattended access proved nothing in this session. Nor does a password pair a session
+/// without control: as a paired device it would come back without the password. `paired`: the
+/// key is on the list now (the user may have taken it off since the session began).
+pub(crate) fn pair_decision(via: AuthVia, control: bool, paired: bool) -> PairDecision {
     match via {
-        AuthVia::Password | AuthVia::Paired => PairDecision::Accept,
-        AuthVia::Operator | AuthVia::Unattended => PairDecision::AskOperator,
+        AuthVia::Paired if paired => PairDecision::Accept,
+        AuthVia::Password if control => PairDecision::Accept,
+        AuthVia::Paired | AuthVia::Password | AuthVia::Operator | AuthVia::Unattended => PairDecision::AskOperator,
     }
 }
 
@@ -596,10 +599,14 @@ mod tests {
 
     #[test]
     fn pairing_is_never_silent() {
-        assert_eq!(pair_decision(AuthVia::Password), PairDecision::Accept);
-        assert_eq!(pair_decision(AuthVia::Paired), PairDecision::Accept);
-        assert_eq!(pair_decision(AuthVia::Operator), PairDecision::AskOperator);
-        assert_eq!(pair_decision(AuthVia::Unattended), PairDecision::AskOperator);
+        assert_eq!(pair_decision(AuthVia::Password, true, false), PairDecision::Accept);
+        assert_eq!(pair_decision(AuthVia::Password, false, false), PairDecision::AskOperator);
+        for control in [true, false] {
+            assert_eq!(pair_decision(AuthVia::Paired, control, true), PairDecision::Accept);
+            assert_eq!(pair_decision(AuthVia::Paired, control, false), PairDecision::AskOperator);
+            assert_eq!(pair_decision(AuthVia::Operator, control, false), PairDecision::AskOperator);
+            assert_eq!(pair_decision(AuthVia::Unattended, control, false), PairDecision::AskOperator);
+        }
     }
 
     #[test]

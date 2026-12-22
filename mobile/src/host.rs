@@ -558,8 +558,9 @@ enum PairState {
 }
 
 /// Build the session's `DataHandlers::on_pair` (desktop `pairing::make_on_pair`). A session
-/// that proved a password (or is already paired) pairs at once; one let in by the user's
-/// Allow or by unattended access first gets the pairing sheet — pairing is never silent.
+/// that proved a password and has control (or is still paired) pairs at once; one without
+/// control, or let in by the user's Allow or by unattended access, first gets the pairing
+/// sheet — pairing is never silent. `view_only` is read when the client asks.
 #[allow(clippy::too_many_arguments)]
 fn make_on_pair<R: Runtime>(
     app: AppHandle<R>,
@@ -570,6 +571,7 @@ fn make_on_pair<R: Runtime>(
     fallback_name: Option<String>,
     pubkey: Option<[u8; 32]>,
     via: AuthVia,
+    view_only: Arc<std::sync::atomic::AtomicBool>,
     sid: u32,
     source: Source,
 ) -> impl FnMut(DataMsg) + Send + 'static {
@@ -607,7 +609,8 @@ fn make_on_pair<R: Runtime>(
                 } else {
                     name
                 };
-                match crate::trust::pair_decision(via) {
+                let control = !view_only.load(Ordering::Relaxed);
+                match crate::trust::pair_decision(via, control, crate::trust::is_paired(&app, &key)) {
                     crate::trust::PairDecision::Accept => {
                         crate::trust::add_paired(&app, &key, &name, &label);
                         *st = PairState::Done(true, String::new());
@@ -1159,7 +1162,7 @@ pub async fn go_online<R: Runtime>(
                             crate::clipsync::apply_remote(&app_clip, &text, |_| {});
                         });
                         // Pairing (PairRequest / Unpair): trust this session's key — at once
-                        // when it proved a password, after the pairing sheet otherwise.
+                        // when it proved a password and has control, after the sheet otherwise.
                         let (beacon_name, beacon_id) = peer_identity(&app3, &sess).await;
                         let source = request_source(&app3, &sess).await;
                         // Voice calls (call.rs): signalling, the client's mic played here, and
@@ -1188,6 +1191,7 @@ pub async fn go_online<R: Runtime>(
                             beacon_name,
                             peer_pubkey,
                             auth_via,
+                            view_only.clone(),
                             sid,
                             source,
                         ));
