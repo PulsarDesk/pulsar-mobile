@@ -32,7 +32,7 @@ import { getPref, setPref, gamepadTarget, setGamepadTarget } from '../store/pref
 import { invoke, listen, hasTauri } from '../tauri.js';
 import { resolveFrameRate, refreshHz, resolveResolution } from './connect.js';
 import { connectedPads, pushGamepadTargets, pushDs5Enabled } from '../session/gamepad-monitor.js';
-import { esc, pairedRow, revokeText } from '../paired-list.js';
+import { esc, pairedRow, removePaired, revokeText } from '../paired-list.js';
 import { RINGTONES, ringtone, setRingtone } from '../call.js';
 
 // ── Expose config module on window so i18n.js setLang can call setConfig ──────
@@ -46,13 +46,13 @@ if (typeof window !== 'undefined') {
 let _toastTimer = null;
 
 /** Show a brief "saved" toast in the settings section. */
-function showToast(msg) {
+function showToast(msg, ms = 2200) {
   const el = document.getElementById('settings-toast');
   if (!el) return;
   el.textContent = msg;
   el.classList.add('show');
   clearTimeout(_toastTimer);
-  _toastTimer = setTimeout(() => el && el.classList.remove('show'), 2200);
+  _toastTimer = setTimeout(() => el && el.classList.remove('show'), ms);
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -913,7 +913,8 @@ async function renderPaired() {
     btn.addEventListener('click', async () => {
       const d = device(btn);
       if (!(await confirmRevokePaired(d))) return;
-      try { await invoke('revoke_paired_device', { key: d.key }); } catch (_) {}
+      const failed = await removePaired(d, invoke);
+      if (failed) showToast(t(failed), 6000);
       renderPaired();
     });
   });

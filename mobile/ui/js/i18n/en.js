@@ -723,6 +723,7 @@ export default {
 	"m.settings.pairedAllow": "Allow control",
 	"m.settings.pairedAllowFailed": "Couldn't save the change. Try again.",
 	"m.settings.pairedRevokeBlocked": "This also removes its control block.",
+	"m.settings.pairedRevokeFailed": "Couldn't save the removal. This device can still connect. Try again.",
 	"call.incoming": "Incoming call",
 	"call.calling": "Calling…",
 	"call.inCall": "In call",

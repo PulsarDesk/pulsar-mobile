@@ -50,7 +50,8 @@ fn now_ms() -> u64 {
 /// Write `json` to a sibling `.tmp` file, then rename it over `path`, so a crash mid-write
 /// can't leave a truncated file that silently resets every pin / pairing. Flushed to the disk
 /// before the rename: a power loss could otherwise leave the new name on an empty file.
-fn atomic_write_json(path: &Path, json: &str) {
+/// `false` = not written (logged), the old file is still there.
+fn atomic_write_json(path: &Path, json: &str) -> bool {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -63,13 +64,15 @@ fn atomic_write_json(path: &Path, json: &str) {
     };
     if let Err(e) = write() {
         log::warn!("pulsar trust: could not write {}: {e}", tmp.display());
-    } else {
-        if let Err(e) = std::fs::rename(&tmp, path) {
-            log::warn!("pulsar trust: rename failed, falling back to direct write: {e}");
-            let _ = std::fs::write(path, json);
-            let _ = std::fs::remove_file(&tmp);
-        }
+        return false;
     }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        log::warn!("pulsar trust: rename failed, falling back to direct write: {e}");
+        let written = std::fs::write(path, json);
+        let _ = std::fs::remove_file(&tmp);
+        return written.is_ok();
+    }
+    true
 }
 
 /// Hex form of a public key (lowercase, 64 chars).
@@ -258,10 +261,9 @@ impl TrustStore {
             .unwrap_or_default()
     }
 
-    pub fn save(&self, path: &Path) {
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            atomic_write_json(path, &json);
-        }
+    /// `false` = not saved, the file is as it was.
+    pub fn save(&self, path: &Path) -> bool {
+        serde_json::to_string_pretty(self).is_ok_and(|json| atomic_write_json(path, &json))
     }
 
     pub fn is_trusted(&self, key: &[u8; 32]) -> bool {
@@ -591,39 +593,49 @@ fn revoked_since(key: &[u8; 32], began: Instant) -> bool {
 }
 
 /// The phone's user removes the device: its block goes too. `end` ends its live sessions, under the
-/// store's lock.
-pub(crate) fn remove_paired<R: Runtime>(app: &AppHandle<R>, key: &[u8; 32], end: impl FnOnce()) -> bool {
-    forget(app, |s| {
-        let removed = s.remove_hex(&key_hex(key));
-        if removed {
-            note_revoked(key);
-            end();
-        }
-        removed
-    })
+/// store's lock, also when the removal cannot be saved (`Err`: the device is still on the list).
+pub(crate) fn remove_paired<R: Runtime>(
+    app: &AppHandle<R>,
+    key: &[u8; 32],
+    end: impl FnOnce(),
+) -> Result<bool, String> {
+    forget(app, |s| remove_from(s, key, end))
 }
 
-/// The device's own wish (`Unpair`): it must not lift a block (`TrustStore::leave`).
-pub(crate) fn leave_paired<R: Runtime>(app: &AppHandle<R>, key: &[u8; 32]) -> bool {
+fn remove_from(s: &mut TrustStore, key: &[u8; 32], end: impl FnOnce()) -> bool {
+    let removed = s.remove_hex(&key_hex(key));
+    if removed {
+        note_revoked(key);
+        end();
+    }
+    removed
+}
+
+/// The device's own wish (`Unpair`): it must not lift a block (`TrustStore::leave`). `Err`: not
+/// saved, it is still paired.
+pub(crate) fn leave_paired<R: Runtime>(app: &AppHandle<R>, key: &[u8; 32]) -> Result<bool, String> {
     forget(app, |s| s.leave(key))
 }
 
-fn forget<R: Runtime>(app: &AppHandle<R>, take: impl FnOnce(&mut TrustStore) -> bool) -> bool {
-    let path = store_path(app);
-    let removed = {
-        let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut s = TrustStore::load(&path);
-        let removed = take(&mut s);
-        if removed {
-            s.save(&path);
-        }
-        removed
-    };
+fn forget<R: Runtime>(app: &AppHandle<R>, take: impl FnOnce(&mut TrustStore) -> bool) -> Result<bool, String> {
+    let removed = forget_paired_in(&store_path(app), take)?;
     if removed {
         log::info!("pulsar host: pairing — client key revoked");
         let _ = app.emit("paired-devices-changed", ());
     }
-    removed
+    Ok(removed)
+}
+
+/// [`forget`] on a store file. Whether `take` removed anything.
+fn forget_paired_in(path: &Path, take: impl FnOnce(&mut TrustStore) -> bool) -> Result<bool, String> {
+    let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = TrustStore::load(path);
+    let removed = take(&mut s);
+    if removed && !s.save(path) {
+        log::warn!("pulsar host: the removal of a pairing could not be saved");
+        return Err("could not save the paired devices".into());
+    }
+    Ok(removed)
 }
 
 /// Settings → Paired devices row.
@@ -960,6 +972,27 @@ mod tests {
             assert_eq!(pq.is_some(), has_pq);
             assert_eq!(admit_in(&p, &key, pq.as_ref()), admitted);
         }
+    }
+
+    #[test]
+    fn a_removal_that_is_not_saved_is_reported() {
+        let p = tmp("full");
+        let key = [0x3C; 32];
+        let mut s = TrustStore::default();
+        s.add(&key, "Laptop", "1", 1);
+        assert!(s.save(&p));
+        // Nothing can be written: the temporary file's name is taken by a folder.
+        let blocker = p.with_extension("json.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        let mut ended = false;
+        assert!(forget_paired_in(&p, |s| remove_from(s, &key, || ended = true)).is_err());
+        assert!(ended, "its sessions end all the same");
+        assert!(forget_paired_in(&p, |s| s.leave(&key)).is_err());
+        assert!(TrustStore::load(&p).is_trusted(&key), "still on the list, as the user is told");
+        std::fs::remove_dir(&blocker).unwrap();
+        assert_eq!(forget_paired_in(&p, |s| remove_from(s, &key, || {})), Ok(true));
+        assert!(!TrustStore::load(&p).is_listed(&key));
+        assert_eq!(forget_paired_in(&p, |s| remove_from(s, &key, || unreachable!())), Ok(false));
     }
 
     /// A file of an older Pulsar loads as it is and is written back the same.

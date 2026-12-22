@@ -723,6 +723,7 @@ export default {
 	"m.settings.pairedAllow": "Разрешить управление",
 	"m.settings.pairedAllowFailed": "Не удалось сохранить изменение. Повторите попытку.",
 	"m.settings.pairedRevokeBlocked": "Запрет управления тоже будет снят.",
+	"m.settings.pairedRevokeFailed": "Не удалось сохранить удаление. Это устройство всё ещё может подключаться. Повторите попытку.",
 	"call.incoming": "Входящий звонок",
 	"call.calling": "Вызов…",
 	"call.inCall": "Идёт звонок",

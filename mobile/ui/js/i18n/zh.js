@@ -712,6 +712,7 @@ export default {
 	"m.settings.pairedAllow": "允许控制",
 	"m.settings.pairedAllowFailed": "无法保存更改，请重试。",
 	"m.settings.pairedRevokeBlocked": "控制限制也会一并解除。",
+	"m.settings.pairedRevokeFailed": "无法保存移除操作，该设备仍可连接。请重试。",
 	"call.incoming": "来电",
 	"call.calling": "正在呼叫…",
 	"call.inCall": "通话中",

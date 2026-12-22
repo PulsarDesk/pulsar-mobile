@@ -727,9 +727,10 @@ fn make_on_pair<R: Runtime>(
         let label = peer_id.clone().unwrap_or_else(|| peer.clone());
         match m {
             DataMsg::Unpair => {
-                crate::trust::leave_paired(&app, &key);
-                *state.lock().unwrap() = PairState::Done(false, String::new());
-                reply(&sender, false, String::new());
+                // Not saved = still paired: the client then tells its user to remove it here.
+                let paired = crate::trust::leave_paired(&app, &key).is_err();
+                *state.lock().unwrap() = PairState::Done(paired, String::new());
+                reply(&sender, paired, String::new());
             }
             DataMsg::PairRequest { name } => {
                 let mut st = state.lock().unwrap();
@@ -1644,10 +1645,11 @@ fn end_sessions(peers: &mut HashMap<u32, PeerHandle>, key: &[u8; 32]) {
 
 /// Settings → Paired devices: remove a device. Its live sessions end.
 ///
-/// JS: `invoke('revoke_paired_device', { key })` → whether an entry was removed.
+/// JS: `invoke('revoke_paired_device', { key })` → whether an entry was removed; rejects when the
+/// removal could not be saved (the sessions end, but the device is still paired).
 #[tauri::command]
-pub async fn revoke_paired_device<R: Runtime>(app: AppHandle<R>, key: String) -> bool {
-    let Some(key) = crate::trust::parse_key(&key) else { return false };
+pub async fn revoke_paired_device<R: Runtime>(app: AppHandle<R>, key: String) -> Result<bool, String> {
+    let Some(key) = crate::trust::parse_key(&key) else { return Ok(false) };
     let hs = app.state::<Mutex<Arc<HostState>>>().lock().unwrap().clone();
     crate::trust::remove_paired(&app, &key, || end_sessions(&mut hs.peers.lock().unwrap(), &key))
 }

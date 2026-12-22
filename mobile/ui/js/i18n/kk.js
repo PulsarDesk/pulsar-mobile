@@ -723,6 +723,7 @@ export default {
 	"m.settings.pairedAllow": "Басқаруға рұқсат беру",
 	"m.settings.pairedAllowFailed": "Өзгерісті сақтау мүмкін болмады. Қайталап көріңіз.",
 	"m.settings.pairedRevokeBlocked": "Басқаруға салынған тыйым да алынады.",
+	"m.settings.pairedRevokeFailed": "Жоюды сақтау мүмкін болмады. Бұл құрылғы әлі де қосыла алады. Қайталап көріңіз.",
 	"call.incoming": "Кіріс қоңырау",
 	"call.calling": "Қоңырау шалынуда…",
 	"call.inCall": "Сөйлесуде",

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test';
-import { pairedRow, revokeText } from './paired-list.js';
+import { pairedRow, removePaired, revokeText } from './paired-list.js';
 import en from './i18n/en.js';
 import kk from './i18n/kk.js';
 import ru from './i18n/ru.js';
@@ -46,6 +46,14 @@ describe('paired devices list', () => {
 		expect(revokeText({ ...device, blocked: true }, t)).toContain('This also removes its control block.');
 	});
 
+	it('says when a removal could not be saved', async () => {
+		const calls = [];
+		expect(await removePaired(device, async (...a) => { calls.push(a); return true; })).toBe(null);
+		expect(calls).toEqual([['revoke_paired_device', { key: 'ab' }]]);
+		const failed = await removePaired(device, async () => { throw 'could not save the paired devices'; });
+		expect(t(failed)).toContain('can still connect');
+	});
+
 	it('says that a connected device is disconnected', () => {
 		const ends = [[en, 'its session ends'], [tr, 'oturumu sonlanır'], [ru, 'сеанс завершится'], [kk, 'сеансы аяқталады'], [zh, '会话将结束']];
 		for (const [cat, text] of ends) expect(cat['m.settings.pairedRevokeConfirm']).toContain(text);
@@ -61,7 +69,7 @@ describe('paired devices list', () => {
 
 	it('is translated', () => {
 		for (const cat of [kk, ru, tr, zh]) {
-			for (const key of ['Allow', 'AllowFailed', 'Blocked', 'Left', 'RevokeBlocked']) {
+			for (const key of ['Allow', 'AllowFailed', 'Blocked', 'Left', 'RevokeBlocked', 'RevokeFailed']) {
 				const text = cat[`m.settings.paired${key}`];
 				expect(text).toBeTruthy();
 				expect(text).not.toBe(en[`m.settings.paired${key}`]);

@@ -32,6 +32,16 @@ export function pairedRow(d, tr, date) {
     </div>`;
 }
 
+/** Remove the pairing. The text key of what went wrong, or null. */
+export async function removePaired(d, invoke) {
+  try {
+    await invoke('revoke_paired_device', { key: d.key });
+    return null;
+  } catch (_) {
+    return 'm.settings.pairedRevokeFailed';
+  }
+}
+
 /** What the confirm sheet says before a pairing is removed. */
 export function revokeText(d, tr) {
   const text = tr('m.settings.pairedRevokeConfirm', { name: pairedName(d) });

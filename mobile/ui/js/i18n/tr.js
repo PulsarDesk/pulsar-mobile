@@ -723,6 +723,7 @@ export default {
 	"m.settings.pairedAllow": "Kontrole izin ver",
 	"m.settings.pairedAllowFailed": "Değişiklik kaydedilemedi. Tekrar dene.",
 	"m.settings.pairedRevokeBlocked": "Kontrol engeli de kalkar.",
+	"m.settings.pairedRevokeFailed": "Kaldırma kaydedilemedi. Bu cihaz hâlâ bağlanabilir. Tekrar dene.",
 	"call.incoming": "Gelen arama",
 	"call.calling": "Aranıyor…",
 	"call.inCall": "Görüşmede",
