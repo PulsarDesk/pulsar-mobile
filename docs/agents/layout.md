@@ -28,10 +28,26 @@ Part of the pulsar-mobile agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
   in-app (the notification opens it). Calling is offered only to a peer that said `Hello`.
   Echo: Android's own canceller (VOICE_COMMUNICATION mic + voice-call track).
   Untested on a device (2026-11-17).
-  Received files (datachan.rs `FileEnd`): reassembled in private storage, then the plugin's
-  `ReceivedFiles.kt` copies them to public Downloads/Pulsar Received (MediaStore on 10+, the
-  public dir with WRITE_EXTERNAL_STORAGE ≤ 9) and posts a notification with Open / Share; the
-  session's files card shows the same actions (`open_received` / `share_received`).
+  copies.rs: copying files and folders over pulsar-core's `transfer` engine (design:
+  `docs/agents/file-transfer.md` there), one `Transfers` per session, as client (key = slot) and as host
+  (key = sid). A guest with control may send files to the phone; nothing on the phone can be
+  browsed or fetched. An existing file is never replaced, the new one gets a number. Resume state:
+  `<app data>/transfers/client` and `/host`, apart on purpose (see the module header), 14 days.
+  Removing a pairing deletes that device's unfinished copies.
+  Received: written directly to Downloads/Pulsar Received when the app can write there (Android 11+
+  without a permission, 9 and 10 with WRITE_EXTERNAL_STORAGE), else to the app's external files
+  folder. `ReceivedFiles.kt` then posts a notification with Open / Share.
+  Sent: `PickedDocs.kt` opens the system picker (files, or a folder). Android 11+ does not let an
+  app open another app's document by `/proc/self/fd/N` again, and the engine reads by path, so
+  outbox.rs copies the picked documents to `<app data>/outbox` first: that needs their size in
+  free space until the copy ends. Documents that cannot be read are left out and named.
+  While a copy runs the plugin's `copyAwake` holds a partial wake lock and a Wi-Fi lock, renewed
+  every minute. Whether a session survives in the background is as before; the copy goes on with
+  the next session to that device.
+  UI: `ui/js/copies.js` (rows, texts, toasts), used by the overlay's Files card and the host screen.
+  iOS: there is no iOS project yet. The code has paths for it (files by `tauri-plugin-dialog`, no
+  folders, received files in Documents by `Info.ios.plist`); never compiled.
+  Untested on a device (2026-12-22).
   trust.rs: the desktop's trust files, same names + JSON shapes — `known_peers.json` (TOFU
   pin of each relay id's host key; `connect_pinned` refuses a changed key with
   `IDENTITY_CHANGED:<id>`, only the user's "trust the new key" → `forget_peer` clears it;

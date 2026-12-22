@@ -37,12 +37,17 @@ import { getConfig } from '../store/config.js';
 import { otpSwitch } from '../otp-rule.js';
 import { withRelayAuth } from '../relay-auth.js';
 import { ApprovalQueue, requestFrom, passwordNote } from '../approval-queue.js';
+import { copyList } from '../copies.js';
 import { callFor, callAction, primaryAction, onCalls, callable } from '../call.js';
 
 // ── State ─────────────────────────────────────────────────────────────────────
 
 /** @type {{ sid: number, peer: string, elapsed: number, viewOnly: boolean }[]} */
 let activePeers = [];
+
+/** Files the connected devices send here: theirs while they are connected, and finished ones. */
+const copies = copyList((c) => c.role === 'host'
+	&& (c.state === 'done' || activePeers.some((p) => p.sid === c.session)));
 
 /** Requests waiting for Allow / Deny; the sheet shows one at a time. */
 const requests = new ApprovalQueue();
@@ -486,6 +491,7 @@ async function goOffline() {
 	myAddr = '';
 	currentOtp = '';
 	activePeers = [];
+	copies.redraw();
 	requests.remove(() => true, Date.now());
 	renderApprovalSheet();
 	stopElapsedCounter();
@@ -527,6 +533,7 @@ async function kickPeer(sid) {
 	} catch (_) {}
 	// Optimistic removal (event will confirm).
 	activePeers = activePeers.filter(p => p.sid !== sid);
+	copies.redraw();
 	renderPeers();
 }
 
@@ -733,6 +740,7 @@ function buildDOM(root) {
     <div id="h-peer-empty" class="empty" style="padding:20px 0 4px">
       ${t('m.host.noPeers')}
     </div>
+    <div id="h-copies"></div>
   </div>
 
   <!-- Accessibility permission is no longer a persistent card here; it is asked
@@ -1004,6 +1012,8 @@ async function subscribeEvents() {
 		})
 	);
 
+	unlisteners.push(await copies.follow());
+
 	unlisteners.push(
 		await listen('host-peer-control', (payload) => {
 			if (!payload) return;
@@ -1017,6 +1027,8 @@ async function subscribeEvents() {
 			if (!payload) return;
 			activePeers = activePeers.filter(p => p.sid !== payload.sid);
 			renderPeers();
+			// Its unfinished copies go with it: they go on when it connects again.
+			copies.redraw();
 			// Its pairing request goes with it; other devices' requests stay.
 			requests.remove((r) => r.sid === payload.sid, Date.now());
 			renderApprovalSheet();
@@ -1065,6 +1077,8 @@ function buildContent() {
 	renderId();
 	renderOtp();
 	renderPeers();
+	$('h-copies')?.appendChild(copies.el);
+	copies.redraw();
 	applyUnattendedHost();
 	// A rebuilt sheet starts closed: show the waiting request again.
 	renderApprovalSheet();

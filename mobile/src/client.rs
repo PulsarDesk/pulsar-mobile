@@ -1153,6 +1153,10 @@ pub async fn unpair_device<R: Runtime>(
 ) -> Result<bool, String> {
     let relay = crate::trust::relay_or_config(&app, &relay);
     crate::trust::set_paired_flag(&app, &relay, &target, false);
+    let id = pulsar_core::proto::DeviceId::parse(&target);
+    if let Some(key) = id.and_then(|id| crate::trust::known_peer_key(&app, &relay, &id)) {
+        crate::copies::forget(&app, crate::copies::Role::Client, &key);
+    }
     let remote = async {
         let mut sess = open_authed(&app, &relay, &target, &netmode, &name, None, None).await.ok()??;
         let r = pulsar_core::service::pair_exchange(&mut sess, DataMsg::Unpair, Duration::from_secs(6))
@@ -1782,6 +1786,9 @@ pub async fn connect_host<R: Runtime>(
         });
     }
 
+    // File copies with this host (copies.rs); goes on with what an earlier session left.
+    let files = crate::copies::client_up(&app, slot, &sess).await;
+
     let app2 = app.clone();
     let mut transport_owned = transport_s.to_string();
     let codec_owned = resolved_codec.clone();
@@ -2113,6 +2120,9 @@ pub async fn connect_host<R: Runtime>(
                                 match sess.try_recv() { Some(m) => batch.push(m), None => break }
                             }
                             for bytes in &batch {
+                                if files.on_payload(bytes) {
+                                    continue;
+                                }
                                 let byte_len = bytes.len() as u64;
                                 if let Some((tag, rtp)) = service::media::parse(bytes) {
                                     if tag == service::media::TAG_FEC_RS || tag == service::media::TAG_FEC {
@@ -2203,7 +2213,7 @@ pub async fn connect_host<R: Runtime>(
                                     // now, not after the silence watchdog).
                                     host_bye = true;
                                 } else {
-                                    crate::datachan::route(&app2, slot, bytes);
+                                    crate::datachan::route(&app2, slot, &files, bytes);
                                 }
                             }
                             if host_bye {
@@ -2741,6 +2751,7 @@ pub async fn connect_host<R: Runtime>(
 
             let _ = app2.pulsar_video().stop_stream(slot);
             crate::call::session_gone(&app2, crate::call::CallKey::Client(slot as u64));
+            crate::copies::down(&app2, crate::copies::Role::Client, slot as u32);
             app2.state::<InputSenders>().0.lock().unwrap().remove(&slot);
             // "Only watch" state of this session (watch.rs) goes with it.
             crate::watch::end(slot).await;

@@ -765,6 +765,9 @@ fn make_on_pair<R: Runtime>(
             DataMsg::Unpair => {
                 // Not saved = still paired: the client then tells its user to remove it here.
                 let paired = crate::trust::leave_paired(&app, &key).is_err();
+                if !paired {
+                    crate::copies::forget(&app, crate::copies::Role::Host, &key);
+                }
                 *state.lock().unwrap() = PairState::Done(paired, String::new());
                 reply(&sender, paired, String::new());
             }
@@ -1378,6 +1381,8 @@ pub async fn go_online<R: Runtime>(
                             }
                             crate::clipsync::apply_remote(&app_clip, &text, |_| {});
                         });
+                        // Files from a guest with control (copies.rs).
+                        data.transfers = Some(crate::copies::host_up(&app3, sid, &sess, view_only.clone()).await);
                         // Pairing (PairRequest / Unpair): trust this session's key — at once
                         // when it proved a password and has control, after the sheet otherwise.
                         let (beacon_name, beacon_id) = peer_identity(&app3, &sess).await;
@@ -1498,6 +1503,7 @@ pub async fn go_online<R: Runtime>(
                         // ── Teardown ──────────────────────────────────────────
                         crate::call::session_gone(&app3, crate::call::CallKey::Host(sid as u64));
                         crate::clipsync::unregister_host(sid);
+                        crate::copies::down(&app3, crate::copies::Role::Host, sid);
                         state3.peers.lock().unwrap().remove(&sid);
                         let _ = app3.emit("host-peer-disconnected", PeerDisconnectedPayload { sid });
 
@@ -1687,7 +1693,11 @@ fn end_sessions(peers: &mut HashMap<u32, PeerHandle>, key: &[u8; 32]) {
 pub async fn revoke_paired_device<R: Runtime>(app: AppHandle<R>, key: String) -> Result<bool, String> {
     let Some(key) = crate::trust::parse_key(&key) else { return Ok(false) };
     let hs = app.state::<Mutex<Arc<HostState>>>().lock().unwrap().clone();
-    crate::trust::remove_paired(&app, &key, || end_sessions(&mut hs.peers.lock().unwrap(), &key))
+    let removed = crate::trust::remove_paired(&app, &key, || end_sessions(&mut hs.peers.lock().unwrap(), &key));
+    if removed != Ok(false) {
+        crate::copies::forget(&app, crate::copies::Role::Host, &key);
+    }
+    removed
 }
 
 // ── set_peer_control ──────────────────────────────────────────────────────────

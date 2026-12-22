@@ -1,62 +1,23 @@
 /**
- * session/files.js — Remote file browser + transfer-progress queue (W4-files-js)
+ * session/files.js — remote file browser + the session's file copies
  *
- * DT-files:
- *   Single-column remote directory browser with breadcrumb + 44px tap rows,
- *   per-file download, OS document-picker upload, and a transfer-progress list
- *   with success/fail states. Remote-ONLY (modes:['remote']).
+ * Single-column directory browser with breadcrumb and 44px tap rows. Every row can be copied to
+ * the phone, folders as well; the header sends files or a folder of the phone (system picker).
+ * The copies themselves (progress, pause, open, ...) are drawn by ../copies.js.
  *
- * Architecture (§1.1, §3 contract):
- *   - Registers itself with the overlay via registerCard() at import time.
- *   - Section 'tools', order 20 (after clipboard/chat section).
- *   - Listens to Tauri events: fs-entries, file-begin, file-progress, file-recv.
- *   - Calls Tauri commands: fs_list, fs_get, send_file.
- *   - OS file picker via <input type=file> (not tauri-plugin-dialog command,
- *     which is a Rust-side dependency; the JS side uses the DOM file input
- *     while the Cargo.toml dependency enables the Rust plugin for W4-rust-data).
+ * Registers itself with the overlay via registerCard() at import time: section 'tools', order 20,
+ * remote mode only.
  *
- * Touch-first design:
- *   - All rows ≥ 44px (--touch-min) — large tap targets for thumb use.
- *   - Breadcrumb is a horizontally scrollable strip.
- *   - Download button shown on each file row (right side, 44×44 minimum).
- *   - Transfer-progress queue scrollable at the top of the panel.
- *   - Indigo accent (--brand / var(--accent)); remote-only, never shown in game.
- *   - Inline styles injected once via _injectStyles(); no bundler needed.
- *
- * Events (Rust → JS, §2.3 contract):
- *   fs-entries   { slot, path, entries:[{name,dir,size}] }
- *   file-begin   { slot, id, name, size, chunks }
- *   file-progress{ slot, id, received, total }
- *   file-recv    { slot, id, name, savedPath, uri, mime }  (uri = Downloads copy, Open/Share)
- *
- * Commands (JS → Rust, §2.3 contract):
- *   fs_list      { slot, path }        → () (reply via fs-entries)
- *   fs_get       { slot, path }        → () (reply via file-* events)
- *   send_file    { slot, name, bytes } → { id }  (base64 bytes, CHUNK=2048 handled in Rust)
+ * Events:   fs-entries { slot, path, entries:[{name,dir,size}] }, and those of ../copies.js
+ * Commands: fs_list { slot, path }, copy_pick { slot, folder }, copy_fetch { slot, path, folder }
  */
 
 import { invoke, listen } from '../tauri.js';
 import { t }              from '../i18n.js';
 import { registerCard }   from './overlay.js';
+import { copyList, fmtSize } from '../copies.js';
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
-
-/** Format a file-size in bytes to a human-readable string. */
-function _fmtSize(bytes) {
-	if (bytes == null || bytes < 0) return '';
-	if (bytes === 0) return '0 B';
-	const units = ['B', 'KB', 'MB', 'GB'];
-	let i = 0;
-	let v = bytes;
-	while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
-	return (i === 0 ? v : v.toFixed(1)) + ' ' + units[i];
-}
-
-/** Clamp a value to [0, 1] for progress rendering. */
-function _pct(received, total) {
-	if (!total || total <= 0) return 0;
-	return Math.min(1, Math.max(0, received / total));
-}
 
 /** Return a file extension icon (emoji or simple ASCII). */
 function _fileIcon(name, isDir) {
@@ -74,18 +35,16 @@ function _fileIcon(name, isDir) {
 	return icons[ext] || '📄';
 }
 
-// ── Transfer queue state ──────────────────────────────────────────────────────
+// ── Copies ────────────────────────────────────────────────────────────────────
 
-/**
- * @typedef {{ id:number, name:string, size:number, received:number, total:number,
- *             state:'pending'|'done'|'fail', direction:'dl'|'ul' }} XferItem
- */
+/** A session is open: the last words of one that ended are not listed (a toast says them). */
+let _live = false;
 
-/** @type {Map<number, XferItem>} — transfer id → item */
-const _xfers = new Map();
+const _copies = copyList((c) => _live && c.role === 'client' && c.session === _slot);
 
-/** Auto-increment for upload IDs (which originate client-side, not from Rust). */
-let _ulIdSeq = 0x8000_0000;
+/** What the phone and the other device can do with folders (`copy_list`). */
+let _canSendFolder = false;
+let _oldPeer = false;
 
 // ── Browser state ──────────────────────────────────────────────────────────────
 
@@ -108,14 +67,6 @@ let _error   = null;
 
 /** @type {HTMLElement|null} — card root, set in mount() */
 let _el = null;
-
-/** @type {HTMLInputElement|null} — hidden file picker */
-let _filePicker = null;
-
-// ── Tauri event unlisteners ─────────────────────────────────────────────────────
-
-/** @type {Function[]} */
-const _unlisten = [];
 
 // ── Path helpers ─────────────────────────────────────────────────────────────────
 
@@ -166,123 +117,43 @@ async function _loadDir(path) {
 	}
 }
 
-// ── Download ─────────────────────────────────────────────────────────────────────
+// ── Copying ──────────────────────────────────────────────────────────────────────
 
-/**
- * Request download of a single file from the host.
- * Progress arrives via file-begin / file-progress / file-recv events.
- * @param {string} name
- */
-async function _downloadFile(name) {
-	const remotePath = _currentPath() === '/'
-		? '/' + name
-		: _currentPath() + '/' + name;
-
+/** Copy a file or folder of the current directory to this phone. */
+async function _download(entry) {
+	const dir = _currentPath();
 	try {
-		await invoke('fs_get', { slot: _slot, path: remotePath });
+		await invoke('copy_fetch', { slot: _slot, path: (dir === '/' ? '' : dir) + '/' + entry.name, folder: entry.dir });
 	} catch (err) {
-		console.error('[files] fs_get error:', err);
+		console.error('[files] copy_fetch error:', err);
+		_showToast(t('m.error'), 'danger');
 	}
 }
 
-// ── Upload ────────────────────────────────────────────────────────────────────────
-
-/** Trigger the OS document picker. */
-function _pickAndUpload() {
-	if (!_filePicker) {
-		_filePicker = document.createElement('input');
-		_filePicker.type     = 'file';
-		_filePicker.multiple = false;
-		_filePicker.style.display = 'none';
-		document.body.appendChild(_filePicker);
-
-		_filePicker.addEventListener('change', () => {
-			const file = _filePicker.files?.[0];
-			_filePicker.value = ''; // reset so the same file can be re-picked
-			if (file) _sendFile(file);
-		});
-	}
-	_filePicker.click();
-}
-
-/**
- * Read a File object and send it to the host via send_file.
- * @param {File} file
- */
-async function _sendFile(file) {
-	const MAX_BYTES = 50 * 1024 * 1024; // 50 MB guard
-	if (file.size > MAX_BYTES) {
-		_showToast(t('session.fileTooBig'), 'warn');
-		return;
-	}
-
-	const id = _ulIdSeq++;
-	/** @type {XferItem} */
-	const item = {
-		id,
-		name:      file.name,
-		size:      file.size,
-		received:  0,
-		total:     file.size,
-		state:     'pending',
-		direction: 'ul',
-	};
-	_xfers.set(id, item);
-	_renderXferQueue();
-
+/** Let the user pick files, or a folder, and send them. */
+async function _send(folder) {
 	try {
-		const buf    = await file.arrayBuffer();
-		const bytes  = _arrayBufferToBase64(buf);
-
-		await invoke('send_file', { slot: _slot, name: file.name, bytes });
-
-		item.received = file.size;
-		item.state    = 'done';
-		_showToast(t('session.fileSent', { name: file.name }), 'ok');
+		await invoke('copy_pick', { slot: _slot, folder });
 	} catch (err) {
-		item.state = 'fail';
-		_showToast(t('session.fileError', { name: file.name }), 'danger');
-		console.error('[files] send_file error:', err);
-	}
-
-	_renderXferQueue();
-
-	// Auto-dismiss completed/failed entries after 8 s
-	setTimeout(() => {
-		if (_xfers.get(id)?.state !== 'pending') {
-			_xfers.delete(id);
-			_renderXferQueue();
-		}
-	}, 8000);
-}
-
-/**
- * Open a received file in another app, or share it (system share sheet). The file lives
- * in the public Downloads/Pulsar Received folder; `item.uri` is its content:// URI.
- * @param {{uri: string, mime?: string}} item  @param {'open'|'share'} how
- */
-async function _openReceived(item, how) {
-	try {
-		const res = await invoke(how === 'open' ? 'open_received' : 'share_received',
-			{ uri: item.uri, mime: item.mime || '' });
-		if (res && res.ok === false) {
-			_showToast(t(res.detail === 'no_app' ? 'm.files.noApp' : 'm.files.actionFail'), 'warn');
-		}
-	} catch (err) {
-		console.warn('[files] ' + how + '_received error:', err);
-		_showToast(t('m.files.actionFail'), 'warn');
+		console.error('[files] copy_pick error:', err);
+		const text = String(err).includes('no_app') ? t('m.copy.noPicker')
+			: String(err).includes('peer_too_old') ? t('m.copy.why.peer_too_old')
+			: t('m.error');
+		_showToast(text, 'warn');
 	}
 }
 
-/** Convert ArrayBuffer → base64 string (chunked to avoid stack overflow). */
-function _arrayBufferToBase64(buf) {
-	const bytes = new Uint8Array(buf);
-	let binary  = '';
-	const CHUNK = 8192;
-	for (let i = 0; i < bytes.length; i += CHUNK) {
-		binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+/** The session's copies, and what it can do. */
+async function _loadCopies() {
+	_copies.clear();
+	const slot = _slot;
+	const list = await _copies.load('client', slot).catch(() => null);
+	if (!list || slot !== _slot) return;
+	if (list.folders !== _canSendFolder || list.old_peer !== _oldPeer) {
+		_canSendFolder = !!list.folders;
+		_oldPeer = !!list.old_peer;
+		_render();
 	}
-	return btoa(binary);
 }
 
 // ── Toast notifications ──────────────────────────────────────────────────────────
@@ -311,86 +182,16 @@ function _showToast(msg, kind = 'ok') {
 
 // ── Tauri event wiring ──────────────────────────────────────────────────────────
 
+/** Once: the card stays mounted from session to session. */
 async function _wireEvents() {
-	// Clean up any previous listeners
-	_unlisten.forEach((fn) => { try { fn(); } catch (_) {} });
-	_unlisten.length = 0;
-
-	_unlisten.push(
-		await listen('fs-entries', ({ slot, path, entries }) => {
-			if (slot !== _slot) return;
-			_loading = false;
-			_entries = entries || [];
-			_error   = null;
-			_render();
-		}),
-
-		await listen('file-begin', ({ slot, id, name, size }) => {
-			if (slot !== _slot) return;
-			/** @type {XferItem} */
-			const item = {
-				id,
-				name,
-				size,
-				received: 0,
-				total:    size,
-				state:    'pending',
-				direction: 'dl',
-			};
-			_xfers.set(id, item);
-			_renderXferQueue();
-		}),
-
-		await listen('file-progress', ({ slot, id, received, total }) => {
-			if (slot !== _slot) return;
-			const item = _xfers.get(id);
-			if (item) {
-				item.received = received;
-				item.total    = total;
-				_renderXferQueue();
-			}
-		}),
-
-		await listen('file-recv', ({ slot, id, name, savedPath, uri, mime }) => {
-			if (slot !== _slot) return;
-			// Empty savedPath = the transfer was incomplete or could not be written.
-			const ok = !!savedPath;
-			const item = _xfers.get(id);
-			if (item) {
-				item.received = ok ? item.total : item.received;
-				item.state    = ok ? 'done' : 'fail';
-				item.uri      = uri || '';
-				item.mime     = mime || '';
-				_renderXferQueue();
-			}
-			if (!ok) {
-				_showToast(t('files.downloadFail', { name }), 'danger');
-			} else if (uri) {
-				_showToast(t('m.files.savedTo', { name, path: savedPath }), 'ok');
-			} else {
-				_showToast(t('files.downloaded', { name }), 'ok');
-			}
-
-			// A file published to Downloads keeps its row (Open / Share); only the last
-			// few stay so the queue doesn't grow for the whole session.
-			if (ok && uri) {
-				const kept = [..._xfers.values()].filter((x) => x.direction === 'dl' && x.uri);
-				if (kept.length > 3) {
-					_xfers.delete(kept[0].id);
-					_renderXferQueue();
-				}
-				return;
-			}
-
-			// Auto-dismiss the completed item after 8 s
-			setTimeout(() => {
-				if (_xfers.get(id)?.state !== 'pending') {
-					_xfers.delete(id);
-					_renderXferQueue();
-				}
-			}, 8000);
-		}),
-	);
+	await listen('fs-entries', ({ slot, path, entries }) => {
+		if (slot !== _slot) return;
+		_loading = false;
+		_entries = entries || [];
+		_error   = null;
+		_render();
+	});
+	await _copies.follow();
 }
 
 // ── Render ───────────────────────────────────────────────────────────────────────
@@ -403,27 +204,26 @@ function _render() {
 	if (!_el) return;
 	_el.innerHTML = '';
 
-	// Card header row: title + upload button
+	// Card header row: title + send buttons
 	const header = document.createElement('div');
 	header.className = 'files-header';
+	const sendBtn = (label, icon) => `
+		<button class="files-upload-btn icon-btn" type="button" aria-label="${label}" title="${label}">
+			<svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true"
+			     stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">${icon}</svg>
+		</button>`;
 	header.innerHTML = `
 		<span class="overlay-card-label files-title">${t('session.filesPanel')}</span>
-		<button class="files-upload-btn icon-btn" type="button"
-		        aria-label="${t('files.upload')}"
-		        title="${t('files.upload')}">
-			<svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-				<path d="M12 3v12M8 7l4-4 4 4" stroke="currentColor" stroke-width="2.2"
-				      stroke-linecap="round" stroke-linejoin="round"/>
-				<path d="M5 20h14" stroke="currentColor" stroke-width="2"
-				      stroke-linecap="round"/>
-			</svg>
-		</button>
+		${sendBtn(t('m.copy.sendFiles'), '<path d="M12 3v12M8 7l4-4 4 4M5 20h14"/>')}
+		${_canSendFolder && !_oldPeer
+			? sendBtn(t('m.copy.sendFolder'), '<path d="M3 6h6l2 2h10v11H3zM12 17v-6M9.5 13.5L12 11l2.5 2.5"/>')
+			: ''}
 	`;
-	header.querySelector('.files-upload-btn').addEventListener('click', () => _pickAndUpload());
+	header.querySelectorAll('.files-upload-btn').forEach((b, i) => b.addEventListener('click', () => _send(i === 1)));
 	_el.appendChild(header);
 
-	// Transfer-progress queue (always visible when non-empty)
-	_renderXferQueue();
+	// The copies of this session (hidden while there are none)
+	_el.appendChild(_copies.el);
 
 	// Breadcrumb navigation strip
 	_renderBreadcrumb();
@@ -480,7 +280,7 @@ function _render() {
 		li.setAttribute('role', 'listitem');
 
 		const icon    = _fileIcon(entry.name, entry.dir);
-		const sizeStr = entry.dir ? '' : _fmtSize(entry.size);
+		const sizeStr = entry.dir ? '' : fmtSize(entry.size);
 
 		li.innerHTML = `
 			<span class="files-row-icon" aria-hidden="true">${icon}</span>
@@ -488,23 +288,19 @@ function _render() {
 				<span class="files-row-name">${_escapeHtml(entry.name)}</span>
 				${sizeStr ? `<span class="files-row-size">${sizeStr}</span>` : ''}
 			</span>
-			${entry.dir
-				? `<svg class="files-row-chevron" width="16" height="16" viewBox="0 0 24 24"
-				       fill="none" aria-hidden="true">
-						<path d="M9 6l6 6-6 6" stroke="currentColor" stroke-width="2.2"
-						      stroke-linecap="round" stroke-linejoin="round"/>
-					</svg>`
-				: `<button class="files-dl-btn icon-btn" type="button"
-				           aria-label="${t('files.download')} ${_escapeHtml(entry.name)}"
-				           data-name="${_escapeHtml(entry.name)}">
-						<svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-							<path d="M12 3v12M8 11l4 4 4-4" stroke="currentColor" stroke-width="2.2"
-							      stroke-linecap="round" stroke-linejoin="round"/>
-							<path d="M5 20h14" stroke="currentColor" stroke-width="2"
-							      stroke-linecap="round"/>
-						</svg>
-					</button>`
-			}
+			${entry.dir && _oldPeer ? '' : `<button class="files-dl-btn icon-btn" type="button">
+				<svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+					<path d="M12 3v12M8 11l4 4 4-4" stroke="currentColor" stroke-width="2.2"
+					      stroke-linecap="round" stroke-linejoin="round"/>
+					<path d="M5 20h14" stroke="currentColor" stroke-width="2"
+					      stroke-linecap="round"/>
+				</svg>
+			</button>`}
+			${entry.dir ? `<svg class="files-row-chevron" width="16" height="16" viewBox="0 0 24 24"
+			       fill="none" aria-hidden="true">
+					<path d="M9 6l6 6-6 6" stroke="currentColor" stroke-width="2.2"
+					      stroke-linecap="round" stroke-linejoin="round"/>
+				</svg>` : ''}
 		`;
 
 		if (entry.dir) {
@@ -513,73 +309,23 @@ function _render() {
 			li.style.cursor = 'pointer';
 			li.addEventListener('click', () => _pushDir(entry.name));
 			li.addEventListener('keydown', (e) => {
+				// Not for the download button in the row.
+				if (e.target !== li) return;
 				if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); _pushDir(entry.name); }
 			});
-		} else {
-			const dlBtn = li.querySelector('.files-dl-btn');
-			dlBtn?.addEventListener('click', (e) => {
-				e.stopPropagation();
-				_downloadFile(entry.name);
-			});
 		}
+		const dl = li.querySelector('.files-dl-btn');
+		// Not in the markup: the name comes from the host and may hold quotes.
+		dl?.setAttribute('aria-label', t(entry.dir ? 'm.copy.getFolder' : 'files.download') + ' — ' + entry.name);
+		dl?.addEventListener('click', (e) => {
+			e.stopPropagation();
+			_download(entry);
+		});
 
 		list.appendChild(li);
 	});
 
 	_el.appendChild(list);
-}
-
-/** Re-render just the transfer-progress queue section. */
-function _renderXferQueue() {
-	if (!_el) return;
-
-	// Remove existing queue element
-	_el.querySelector('.files-xfer-queue')?.remove();
-
-	if (_xfers.size === 0) return;
-
-	const queue = document.createElement('div');
-	queue.className = 'files-xfer-queue';
-
-	_xfers.forEach((item) => {
-		const pct    = Math.round(_pct(item.received, item.total) * 100);
-		const label  = item.direction === 'dl' ? '↓' : '↑';
-		const stateClass =
-			item.state === 'done'   ? 'xfer-done'
-			: item.state === 'fail' ? 'xfer-fail'
-			: 'xfer-pending';
-
-		const row = document.createElement('div');
-		row.className = 'files-xfer-row ' + stateClass;
-
-		row.innerHTML = `
-			<span class="xfer-dir" aria-hidden="true">${label}</span>
-			<span class="xfer-name" title="${_escapeHtml(item.name)}">${_escapeHtml(item.name)}</span>
-			<span class="xfer-pct">${item.state === 'pending' ? pct + '%' : item.state === 'done' ? '✓' : '✗'}</span>
-			${item.state === 'pending' ? `<div class="xfer-bar"><div class="xfer-fill" style="width:${pct}%"></div></div>` : ''}
-			${item.state === 'done' && item.uri ? `<div class="xfer-actions">
-				<button class="xfer-act" type="button" data-act="open">${t('m.files.open')}</button>
-				<button class="xfer-act" type="button" data-act="share">${t('m.files.share')}</button>
-			</div>` : ''}
-		`;
-		row.querySelector('[data-act="open"]')?.addEventListener('click', () => _openReceived(item, 'open'));
-		row.querySelector('[data-act="share"]')?.addEventListener('click', () => _openReceived(item, 'share'));
-
-		queue.appendChild(row);
-	});
-
-	// Insert after the header, before the breadcrumb
-	const breadcrumb = _el.querySelector('.files-breadcrumb');
-	if (breadcrumb) {
-		_el.insertBefore(queue, breadcrumb);
-	} else {
-		const header = _el.querySelector('.files-header');
-		if (header) {
-			header.after(queue);
-		} else {
-			_el.prepend(queue);
-		}
-	}
 }
 
 /** Render the breadcrumb navigation strip. */
@@ -635,17 +381,7 @@ function _renderBreadcrumb() {
 		strip.appendChild(upBtn);
 	}
 
-	// Insert after xfer queue (if any) or after header
-	const xferQueue = _el.querySelector('.files-xfer-queue');
-	const header    = _el.querySelector('.files-header');
-
-	if (xferQueue) {
-		xferQueue.after(strip);
-	} else if (header) {
-		header.after(strip);
-	} else {
-		_el.prepend(strip);
-	}
+	_copies.el.after(strip);
 }
 
 // ── XSS guard ────────────────────────────────────────────────────────────────────
@@ -705,91 +441,6 @@ function _injectStyles() {
 .files-upload-btn:active {
 	background: oklch(1 0 0 / 0.18);
 	transform: scale(0.93);
-}
-
-/* ---- Transfer queue ---- */
-.files-xfer-queue {
-	display: flex;
-	flex-direction: column;
-	gap: 5px;
-	margin: 0 0 8px;
-	padding: 8px 0 0;
-	border-top: 1px solid oklch(1 0 0 / 0.08);
-}
-
-.files-xfer-row {
-	display: grid;
-	grid-template-columns: 18px 1fr 30px;
-	grid-template-rows: auto auto;
-	align-items: center;
-	gap: 0 8px;
-	padding: 4px 0;
-	position: relative;
-}
-
-.xfer-dir {
-	font-size: 12px;
-	font-weight: 700;
-	color: var(--brand, oklch(0.555 0.205 272));
-	text-align: center;
-	grid-row: 1;
-}
-.xfer-name {
-	font-size: 12px;
-	color: oklch(0.9 0 0);
-	white-space: nowrap;
-	overflow: hidden;
-	text-overflow: ellipsis;
-	grid-row: 1;
-}
-.xfer-pct {
-	font-family: var(--font-mono, 'JetBrains Mono', monospace);
-	font-size: 11px;
-	font-weight: 600;
-	text-align: right;
-	color: oklch(0.78 0 0);
-	grid-row: 1;
-}
-.xfer-done .xfer-pct { color: oklch(0.63 0.15 158); }
-
-/* Received file: Open / Share (row 2, full width) */
-.xfer-actions {
-	grid-column: 1 / -1;
-	grid-row: 2;
-	display: flex;
-	gap: 6px;
-	margin-top: 4px;
-}
-.xfer-act {
-	flex: 1;
-	min-height: 36px;
-	border: 1px solid oklch(1 0 0 / 0.14);
-	border-radius: 8px;
-	background: oklch(1 0 0 / 0.06);
-	color: oklch(0.92 0 0);
-	font: inherit;
-	font-size: 12px;
-	font-weight: 600;
-	cursor: pointer;
-}
-.xfer-act:active { background: oklch(1 0 0 / 0.16); }
-.xfer-fail .xfer-pct { color: oklch(0.575 0.205 25); }
-
-/* Progress bar spans full width on row 2 */
-.xfer-bar {
-	grid-column: 1 / -1;
-	grid-row: 2;
-	height: 3px;
-	background: oklch(1 0 0 / 0.12);
-	border-radius: 2px;
-	overflow: hidden;
-	margin-top: 4px;
-}
-.xfer-fill {
-	height: 100%;
-	background: var(--brand, oklch(0.555 0.205 272));
-	border-radius: 2px;
-	transition: width 0.2s linear;
 }
 
 /* ---- Breadcrumb strip ---- */
@@ -1024,39 +675,43 @@ function _injectStyles() {
 /**
  * Called by the overlay when it inserts this card's DOM element.
  * @param {HTMLElement} el
+ * @param {number} slot — the overlay's session slot
  */
-function _mount(el) {
+function _mount(el, slot) {
 	_el = el;
 	_el.classList.add('files-card');
 
-	// Determine the active slot from the bus (session-started stores it on body or bus)
-	const busSlot = window.__pulsarBus?._activeSlot ?? 0;
-	_slot = typeof busSlot === 'number' ? busSlot : 0;
-
-	// Wire events
-	_wireEvents().catch((e) => console.warn('[files] event wire error:', e));
+	_slot = typeof slot === 'number' ? slot : 0;
+	_live = document.body.classList.contains('in-session');
 
 	// Initial render (shows "home" button to trigger the first load)
 	_render();
+
+	// Then the copies: their events, and what happened before the card was first shown.
+	_wireEvents()
+		.then(() => (_live ? _loadCopies() : null))
+		.catch((e) => console.warn('[files] event wire error:', e));
+	window.addEventListener('langchange', () => { _copies.redraw(); _render(); });
 
 	// Listen for slot changes from the bus
 	window.__pulsarBus?.on('session-started', ({ slot }) => {
 		if (typeof slot === 'number') {
 			_slot = slot;
+			_live = true;
+			_canSendFolder = _oldPeer = false;
 			// Reset browser state for the new session
 			_crumbs  = [];
 			_entries = null;
 			_loading = false;
 			_error   = null;
 			_render();
+			_loadCopies();
 		}
 	});
 
 	window.__pulsarBus?.on('session-ended', () => {
-		// Tear down listeners and reset state
-		_unlisten.forEach((fn) => { try { fn(); } catch (_) {} });
-		_unlisten.length = 0;
-		_xfers.clear();
+		_live = false;
+		_copies.clear();
 		_crumbs  = [];
 		_entries = null;
 		_loading = false;

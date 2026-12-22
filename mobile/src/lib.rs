@@ -12,6 +12,7 @@ mod call;
 mod client;
 mod clipsync;
 mod config;
+mod copies;
 mod datachan;
 mod decode_caps;
 mod ds5;
@@ -23,6 +24,7 @@ mod identity;
 mod mobile_link;
 mod input_cmds;
 mod net;
+mod outbox;
 mod pad_feed;
 mod relay_cmds;
 mod rtp;
@@ -43,7 +45,11 @@ pub fn run() {
             .with_tag("PulsarMobile"),
     );
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // iOS picks files to send through it; Android has its own picker (plugin `pickDocs`).
+    #[cfg(not(target_os = "android"))]
+    let builder = builder.plugin(tauri_plugin_dialog::init());
+    builder
         // Native video surface under the (transparent) webview — Android/iOS.
         .plugin(tauri_plugin_pulsar_video::init())
         // Per-slot input senders (existing, owned by client.rs).
@@ -52,8 +58,8 @@ pub fn run() {
         .manage(session_cmds::SessionRegistry::default())
         // Per-slot password-prompt oneshots (W3-client-authprompt).
         .manage(session_cmds::PwPending::default())
-        // Per-slot file reassembly state (W4-rust-data, owned by datachan.rs).
-        .manage(datachan::XferMap::default())
+        // File copies of every session, both roles (copies.rs).
+        .manage(copies::Copies::default())
         // W5: which slot is the active foreground pane (audio routing).
         .manage(session_cmds::ActivePane::default())
         // W5: claimed-display map (freeDisplayFor logic for split panes).
@@ -80,6 +86,7 @@ pub fn run() {
         // Two-way clipboard sync watcher (clipsync.rs): idle while no session is open.
         .setup(|app| {
             clipsync::spawn_watcher(app.handle().clone());
+            copies::tidy(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -187,8 +194,10 @@ pub fn run() {
             clipsync::set_clipboard_sync,
             datachan::send_chat,
             datachan::fs_list,
-            datachan::fs_get,
-            datachan::send_file,
+            copies::copy_pick,
+            copies::copy_fetch,
+            copies::copy_control,
+            copies::copy_list,
             datachan::self_avatar,
             datachan::set_avatar_image,
         ])

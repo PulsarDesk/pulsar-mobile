@@ -1055,7 +1055,9 @@ body[data-mode="game"] .slider::-webkit-slider-thumb { background: var(--cyan); 
 	font-weight: 500;
 	border-radius: var(--r-pill);
 	padding: 10px 18px;
-	white-space: nowrap;
+	width: max-content;
+	max-width: calc(100vw - 32px);
+	text-align: center;
 	box-shadow: var(--shadow-lg);
 	opacity: 0;
 	pointer-events: none;
@@ -1107,6 +1109,66 @@ body.in-session .toast {
 	from { opacity: 0; transform: translateY(14px); }
 	to   { opacity: 1; transform: none; }
 }
+
+/* ---- File copies (js/copies.js): in the light host card and the dark session overlay ---- */
+.copies {
+	display: flex;
+	flex-direction: column;
+	margin: 0 0 8px;
+	color: var(--text);
+}
+.copies[hidden], .copies [hidden] { display: none; }
+.overlay-card .copies { color: oklch(0.92 0 0); }
+.copy-row {
+	padding: 10px 0;
+	border-top: 1px solid color-mix(in oklch, currentColor 12%, transparent);
+}
+.copy-name {
+	font-size: 14px;
+	font-weight: 600;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.copy-bar {
+	height: 4px;
+	margin: 7px 0 5px;
+	border-radius: 2px;
+	overflow: hidden;
+	background: color-mix(in oklch, currentColor 14%, transparent);
+}
+.copy-bar > div {
+	height: 100%;
+	border-radius: 2px;
+	background: var(--brand);
+	transition: width 0.25s linear;
+}
+.copy-row[data-state='paused'] .copy-bar > div { opacity: 0.45; }
+/* The size is not known yet. */
+.copy-bar.unknown > div { width: 100% !important; opacity: 0.35; }
+.copy-text, .copy-left-out {
+	font-size: 12.5px;
+	line-height: 1.4;
+	overflow-wrap: anywhere;
+	font-variant-numeric: tabular-nums;
+	color: color-mix(in oklch, currentColor 72%, transparent);
+}
+.copy-row[data-state='failed'] .copy-text { color: oklch(0.62 0.19 25); }
+.overlay-card .copy-row[data-state='failed'] .copy-text { color: oklch(0.74 0.14 25); }
+.copy-actions { display: flex; gap: 8px; margin-top: 8px; }
+.copy-actions button {
+	flex: 1;
+	min-height: var(--touch-min);
+	border: 1px solid color-mix(in oklch, currentColor 18%, transparent);
+	border-radius: var(--r-sm);
+	background: color-mix(in oklch, currentColor 6%, transparent);
+	color: inherit;
+	font: inherit;
+	font-size: 13px;
+	font-weight: 600;
+	cursor: pointer;
+}
+.copy-actions button:active { background: color-mix(in oklch, currentColor 16%, transparent); }
 
 /* ── In-session input: block native webview gestures so only our engine drives
    the host (1-finger never scrolls the page; 2-finger is our scroll/zoom). ── */
