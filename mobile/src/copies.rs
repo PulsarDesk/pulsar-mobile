@@ -111,8 +111,6 @@ struct Live {
     /// The peer's public key (hex).
     peer: String,
     items: Vec<Item>,
-    /// Fetches of folders (see [`Live::update`]).
-    folders: HashSet<String>,
 }
 
 /// What a new status means for the app.
@@ -123,12 +121,7 @@ struct Update {
 }
 
 impl Live {
-    fn update(&mut self, key: Key, mut status: Status) -> Update {
-        let old_peer = self.files.as_ref().is_some_and(|f| f.peer() == Peer::Old);
-        if status.state == State::Failed(Reason::NotFound) && old_peer && self.folders.contains(&status.id) {
-            // An old host answers for a folder as for a file that is not there.
-            status.state = State::Failed(Reason::PeerTooOld);
-        }
+    fn update(&mut self, key: Key, status: Status) -> Update {
         let i = self.items.iter().position(|i| i.status.id == status.id);
         let moved = status.state == State::Running && i.is_none_or(|i| self.items[i].status.bytes != status.bytes);
         let item = match i {
@@ -252,7 +245,7 @@ async fn up<R: Runtime>(app: &AppHandle<R>, key: Key, session: &Session, mut con
     let gen = copies.gens.fetch_add(1, Ordering::Relaxed);
     let peer = session.peer_pubkey().await.map(|k| crate::trust::key_hex(&k)).unwrap_or_default();
     // Before the engine starts: it tells at once what it goes on with.
-    let live = Live { gen, files: None, peer, items: Vec::new(), folders: HashSet::new() };
+    let live = Live { gen, files: None, peer, items: Vec::new() };
     copies.live.lock().unwrap().insert(key, live);
     let app2 = app.clone();
     config.on_status = Arc::new(move |s| on_status(&app2, key, gen, s));
@@ -286,11 +279,14 @@ pub(crate) fn forget<R: Runtime>(app: &AppHandle<R>, role: Role, key: &[u8; 32])
 
 /// Runs on the engine's threads, also on the one that sends: never blocks.
 fn on_status<R: Runtime>(app: &AppHandle<R>, key: Key, gen: u64, status: Status) {
+    // A file of an older computer that has no control: nothing came in, so the list stays as it is.
+    let refused = key.0 == Role::Host && !status.outgoing && status.state == State::Failed(Reason::NoControl);
     let copies = app.state::<Copies>();
     let update = {
         let mut live = copies.live.lock().unwrap();
         match live.get_mut(&key) {
             Some(l) if l.gen != gen => return,
+            Some(l) if refused && l.items.iter().all(|i| i.status.id != status.id) => return,
             Some(l) => l.update(key, status),
             // The session just ended: its last words.
             None => Update { item: Item::new(key, status), moved: false },
@@ -558,11 +554,7 @@ pub async fn copy_fetch<R: Runtime>(app: AppHandle<R>, slot: u8, path: String, f
     let app2 = app.clone();
     let into = tauri::async_runtime::spawn_blocking(move || received_dir(&app2)).await.map_err(|e| e.to_string())?;
     let (files, _) = transfers(&app, key)?;
-    let id = files.fetch(&path, into);
-    if let Some(l) = app.state::<Copies>().live.lock().unwrap().get_mut(&key).filter(|_| folder) {
-        l.folders.insert(id.clone());
-    }
-    Ok(id)
+    Ok(files.fetch(&path, folder, into))
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -633,7 +625,8 @@ fn with_stored(key: Key, l: &Live, stored: Vec<transfer::Stored>) -> Vec<Item> {
     let mut items = l.items.clone();
     for s in stored.into_iter().filter(|s| s.peer == l.peer && s.paused) {
         if !items.iter().any(|i| i.status.id == s.id) {
-            items.push(Item::new(key, blank(s.id, s.peer, s.outgoing, s.name, State::Paused(Reason::Paused))));
+            let why = State::Paused(s.reason.unwrap_or(Reason::Paused));
+            items.push(Item::new(key, blank(s.id, s.peer, s.outgoing, s.name, why)));
         }
     }
     items
@@ -651,7 +644,7 @@ mod tests {
     const KEY: Key = (Role::Client, 0);
 
     fn live() -> Live {
-        Live { gen: 0, files: None, peer: "aa".into(), items: Vec::new(), folders: HashSet::new() }
+        Live { gen: 0, files: None, peer: "aa".into(), items: Vec::new() }
     }
 
     fn status(id: &str, state: State, bytes: u64) -> Status {
@@ -699,11 +692,13 @@ mod tests {
             outgoing: true,
             name: "Game".into(),
             paused,
+            reason: paused.then_some(Reason::NoSpace),
         };
         let stored = vec![s("here", "aa", true), s("old", "aa", true), s("other", "bb", true), s("runs", "aa", false)];
         let items = with_stored(KEY, &l, stored);
         assert_eq!(items.iter().map(|i| &i.status.id[..]).collect::<Vec<_>>(), ["here", "old"]);
         assert_eq!(items[0].status.bytes, 5);
+        assert_eq!(items[1].status.state, State::Paused(Reason::NoSpace));
     }
 
     #[test]
