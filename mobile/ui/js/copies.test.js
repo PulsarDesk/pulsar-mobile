@@ -37,7 +37,7 @@ describe('a copy in words', () => {
 	});
 
 	it('gives every reason its own text, in every language', () => {
-		const texts = REASONS.map((reason) => reasonText({ ...copy, state: 'failed', reason }, t));
+		const texts = REASONS.map((reason) => reasonText({ ...copy, outgoing: true, state: 'failed', reason }, t));
 		expect(new Set(texts).size).toBe(REASONS.length);
 		// One from a later version.
 		expect(reasonText({ ...copy, reason: 'new_reason' }, t)).toBe(texts.at(-1));
@@ -55,6 +55,10 @@ describe('a copy in words', () => {
 		const full = { ...copy, state: 'paused', reason: 'no_space' };
 		expect(reasonText(full, t)).toContain('this phone');
 		expect(reasonText({ ...full, outgoing: true }, t)).toContain('other device');
+		// The files were picked on the other device: "pick them again" is no advice here.
+		const lost = { ...copy, state: 'paused', reason: 'source_lost' };
+		expect(reasonText({ ...lost, outgoing: true }, t)).toContain('Pick them again');
+		expect(reasonText(lost, t)).toBe(en['m.copy.why.unreadable']);
 		const control = { ...copy, state: 'paused', reason: 'no_control' };
 		expect(reasonText({ ...control, role: 'host' }, t)).not.toBe(reasonText(control, t));
 	});

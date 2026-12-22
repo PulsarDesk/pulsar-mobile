@@ -49,6 +49,8 @@ export function reasonText(c, tr = t) {
 	if (why === 'no_control' && c.role === 'host') return tr('m.copy.why.no_control_here');
 	// Whose disk is full: ours when we receive.
 	if (why === 'no_space' && !c.outgoing) return tr('m.copy.why.no_space_here');
+	// Picked on the other device: nobody here can pick them again.
+	if (why === 'source_lost' && !c.outgoing) return tr('m.copy.why.unreadable');
 	// Stopped by an earlier connection: this one has its own allowance.
 	if (why === 'relay_limit' && !c.relay_spent) return tr('m.copy.why.relay_limit_before');
 	return tr('m.copy.why.' + why);
