@@ -40,8 +40,10 @@ Part of the pulsar-mobile agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
   password and has control; Settings → Paired devices lists / revokes. A control block set on a
   paired device is kept there: all its sessions start blocked, however they get in, until the user
   allows control in the connection list or in that list, or removes the pairing. A device that
-  unpairs itself stays in `left_blocked`, not trusted, so it cannot shed the block. Removing a
-  pairing there ends the device's live sessions, and refuses one still being let in) and `device_creds.json` (client: the
+  unpairs itself stays in `left_blocked`, not trusted, so it cannot shed the block. A device
+  blocked by hand before it pairs takes the block along. While one session of any device only
+  watches, its next one does too, unless the user taps Allow for it (`host.rs` `start_control`).
+  Removing a pairing there ends the device's live sessions, and refuses one still being let in) and `device_creds.json` (client: the
   host accepted our `pair_device`; Devices → ⋮ → Pair / Unpair).
   guess_limit.rs: limits on guessing the connect password of this phone as host (per source
   address, plus a total), counted before the check and refunded when it was right. Clients that
@@ -51,7 +53,8 @@ Part of the pulsar-mobile agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
   30 s get the sheet (known clients: 4 of their own); any other still waits 60 s for the password,
   which is now also read while the sheet is open. `ui/js/approval-queue.js` shows one request at
   a time, oldest first, and binds each tap to the request on screen; `session-request-closed`
-  takes one off the sheet.
+  takes one off the sheet. Going offline or starting hosting again refuses requests and
+  sessions still being let in (`HostState::retire`); connected sessions survive a new start.
   pad_feed.rs: physical gamepads — Kotlin `PadInput` sends pad state over a loopback
   UDP socket (token-prefixed datagrams), forwarded to the active pane's host as
   `GamepadSlot`; neutral state on focus loss / pane change / session end; rumble back.

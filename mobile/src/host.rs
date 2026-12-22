@@ -36,7 +36,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -239,12 +239,39 @@ pub(crate) struct PeerHandle {
     pub(crate) kick: Arc<Notify>,
     /// Control revoked: this session's input and clipboard are dropped (Settings → "Start new
     /// connections without control" seeds it; the connection list's control switch flips it).
-    pub(crate) view_only: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) view_only: Arc<AtomicBool>,
     /// The user blocked it by hand. Not set by "Start new connections without control": only this
     /// is kept when the device pairs.
-    blocked: Arc<std::sync::atomic::AtomicBool>,
+    blocked: Arc<AtomicBool>,
     /// The client's static key.
     key: Option<[u8; 32]>,
+    /// What the connection list shows (`PeerConnectedPayload`).
+    peer: String,
+    pq: bool,
+}
+
+/// How a new session of the device `key` starts: `(view_only, blocked)`. `by_user`: the user
+/// blocked this paired device. A device with a live session that only watches must not get control
+/// by opening one more, unless the user tapped Allow for the new one.
+fn start_control(
+    peers: &HashMap<u32, PeerHandle>,
+    key: Option<&[u8; 32]>,
+    via: AuthVia,
+    by_user: bool,
+    start_view_only: bool,
+) -> (bool, bool) {
+    let live = |flag: fn(&PeerHandle) -> &AtomicBool| {
+        via != AuthVia::Operator
+            && key.is_some_and(|k| peers.values().any(|p| p.key.as_ref() == Some(k) && flag(p).load(Ordering::Relaxed)))
+    };
+    (by_user || start_view_only || live(|p| &p.view_only), by_user || live(|p| &p.blocked))
+}
+
+/// The device `key` pairs: a block the user set by hand on any of its sessions (`own`: on the one
+/// that asks) covers all of them from now on. `None` = no block, else the sessions changed.
+fn spread_block(peers: &HashMap<u32, PeerHandle>, key: &[u8; 32], own: bool) -> Option<Vec<u32>> {
+    let blocked = |p: &PeerHandle| p.key.as_ref() == Some(key) && p.blocked.load(Ordering::Relaxed);
+    (own || peers.values().any(blocked)).then(|| set_control(peers, None, Some(key), false))
 }
 
 /// Allow or block the control of the session `sid`, and of every session of the device `key`.
@@ -286,6 +313,18 @@ pub struct HostState {
     pub(crate) peers: Arc<Mutex<HashMap<u32, PeerHandle>>>,
     /// Open requests by reqId. Dropping one refuses it.
     pub(crate) pending: Mutex<HashMap<u32, PendingRequest>>,
+    /// Went offline, or hosting started again: a session still being let in must not come in.
+    over: AtomicBool,
+}
+
+impl HostState {
+    /// No request and no session gets in through this state any more.
+    fn retire(&self) {
+        let mut pending = self.pending.lock().unwrap();
+        self.over.store(true, Ordering::SeqCst);
+        // Dropping the answers refuses the requests still open.
+        pending.clear();
+    }
 }
 
 impl Default for HostState {
@@ -295,6 +334,7 @@ impl Default for HostState {
             otp: Arc::new(Mutex::new(String::new())),
             peers: Arc::new(Mutex::new(HashMap::new())),
             pending: Mutex::new(HashMap::new()),
+            over: AtomicBool::new(false),
         }
     }
 }
@@ -488,11 +528,14 @@ async fn request_source<R: Runtime>(app: &AppHandle<R>, sess: &pulsar_core::Sess
     }
 }
 
-/// Register an open request; the answer arrives on the returned channel. [`close_request`] must
-/// follow.
+/// Register an open request; the answer arrives on the returned channel (closed at once when
+/// `host_state` is over). [`close_request`] must follow.
 fn add_request(host_state: &HostState, req_id: u32, shown: bool) -> oneshot::Receiver<bool> {
     let (answer, rx) = oneshot::channel::<bool>();
-    host_state.pending.lock().unwrap().insert(req_id, PendingRequest { answer, shown });
+    let mut pending = host_state.pending.lock().unwrap();
+    if !host_state.over.load(Ordering::SeqCst) {
+        pending.insert(req_id, PendingRequest { answer, shown });
+    }
     rx
 }
 
@@ -546,7 +589,6 @@ struct PairRequestPayload {
 #[allow(clippy::too_many_arguments)]
 async fn ask_operator_pair<R: Runtime>(
     app: &AppHandle<R>,
-    host_state: &Arc<HostState>,
     sid: u32,
     source: Source,
     peer: &str,
@@ -567,12 +609,29 @@ async fn ask_operator_pair<R: Runtime>(
         id,
         fingerprint: crate::trust::fingerprint(&crate::trust::key_hex(key)),
     };
-    let rx = add_request(host_state, req_id, true);
+    // The state of now: hosting may have started again since the session came in, and the answer
+    // is looked up there (`respond_request`).
+    let host_state = app.state::<Mutex<Arc<HostState>>>().lock().unwrap().clone();
+    let rx = add_request(&host_state, req_id, true);
     show_request(app, "pair-request", payload, peer);
     let out = tokio::time::timeout(approvals::ASK_TIME, rx).await.ok().and_then(|r| r.ok());
-    close_request(app, host_state, req_id, out == Some(true));
+    close_request(app, &host_state, req_id, out == Some(true));
     log::info!("pulsar host: pairing — operator decision for {peer}: {out:?}");
     out
+}
+
+/// [`spread_block`], telling the UI. Whether the block is to be stored with the pairing.
+fn keep_block<R: Runtime>(
+    app: &AppHandle<R>,
+    peers: &Mutex<HashMap<u32, PeerHandle>>,
+    key: &[u8; 32],
+    own: &AtomicBool,
+) -> bool {
+    let changed = spread_block(&peers.lock().unwrap(), key, own.load(Ordering::Relaxed));
+    for sid in changed.iter().flatten() {
+        let _ = app.emit("host-peer-control", PeerControlPayload { sid: *sid, view_only: true });
+    }
+    changed.is_some()
 }
 
 /// One session's pairing state: one decision per session; repeated requests re-send it.
@@ -590,15 +649,15 @@ enum PairState {
 #[allow(clippy::too_many_arguments)]
 fn make_on_pair<R: Runtime>(
     app: AppHandle<R>,
-    host_state: Arc<HostState>,
+    peers: Arc<Mutex<HashMap<u32, PeerHandle>>>,
     sender: pulsar_core::SessionSender,
     peer: String,
     peer_id: Option<String>,
     fallback_name: Option<String>,
     pubkey: Option<[u8; 32]>,
     via: AuthVia,
-    view_only: Arc<std::sync::atomic::AtomicBool>,
-    blocked: Arc<std::sync::atomic::AtomicBool>,
+    view_only: Arc<AtomicBool>,
+    blocked: Arc<AtomicBool>,
     sid: u32,
     source: Source,
 ) -> impl FnMut(DataMsg) + Send + 'static {
@@ -637,7 +696,7 @@ fn make_on_pair<R: Runtime>(
                     name
                 };
                 let control = || !view_only.load(Ordering::Relaxed);
-                let by_user = || blocked.load(Ordering::Relaxed);
+                let by_user = || keep_block(&app, &peers, &key, &blocked);
                 match crate::trust::add_unasked(&app, &key, &name, &label, via, control, by_user) {
                     true => {
                         *st = PairState::Done(true, String::new());
@@ -646,15 +705,15 @@ fn make_on_pair<R: Runtime>(
                     false => {
                         *st = PairState::Pending;
                         drop(st);
-                        let (app, host_state, sender, state) =
-                            (app.clone(), host_state.clone(), sender.clone(), state.clone());
+                        let (app, peers, sender, state) =
+                            (app.clone(), peers.clone(), sender.clone(), state.clone());
                         let (peer, peer_id, blocked) = (peer.clone(), peer_id.clone(), blocked.clone());
                         tauri::async_runtime::spawn(async move {
                             let (paired, reason) =
-                                match ask_operator_pair(&app, &host_state, sid, source, &peer, &key, &name, peer_id).await {
+                                match ask_operator_pair(&app, sid, source, &peer, &key, &name, peer_id).await {
                                     Some(true) => {
                                         crate::trust::add_paired(&app, &key, &name, &label, || {
-                                            blocked.load(Ordering::Relaxed)
+                                            keep_block(&app, &peers, &key, &blocked)
                                         });
                                         (true, "")
                                     }
@@ -715,7 +774,7 @@ pub async fn go_online<R: Runtime>(
         let prev = app.state::<Mutex<Arc<HostState>>>().lock().unwrap().clone();
         prev.cancel.notify_one();
         // Its open requests can no longer be answered: refuse them now.
-        prev.pending.lock().unwrap().clear();
+        prev.retire();
         prev.peers.clone()
     };
 
@@ -740,6 +799,7 @@ pub async fn go_online<R: Runtime>(
         otp: Arc::new(Mutex::new(password.clone())),
         peers,
         pending: Mutex::new(HashMap::new()),
+        over: AtomicBool::new(false),
     });
     *app.state::<Mutex<Arc<HostState>>>().lock().unwrap() = new_state.clone();
 
@@ -758,6 +818,24 @@ pub async fn go_online<R: Runtime>(
 
     // Emit the initial password so the UI can display it immediately.
     let _ = app.emit("host-password", HostPasswordPayload { password: password.clone() });
+
+    // Sessions that stayed connected: a reloaded UI does not know them, and could not block or
+    // disconnect them (one that does ignores the repeated sid).
+    let live: Vec<PeerConnectedPayload> = {
+        let peers = new_state.peers.lock().unwrap();
+        peers
+            .iter()
+            .map(|(sid, p)| PeerConnectedPayload {
+                sid: *sid,
+                peer: p.peer.clone(),
+                view_only: p.view_only.load(Ordering::Relaxed),
+                pq: p.pq,
+            })
+            .collect()
+    };
+    for p in live {
+        let _ = app.emit("host-peer-connected", p);
+    }
 
     // ── Spawn accept loop ─────────────────────────────────────────────────────
     let app2 = app.clone();
@@ -835,32 +913,40 @@ pub async fn go_online<R: Runtime>(
                         // "Start new connections without control" (Settings): the session's
                         // input is dropped until the host user allows control (connection list).
                         // So does every session of a paired device whose control the user
-                        // blocked, however it got in.
+                        // blocked, however it got in, and a further one of a device that only
+                        // watches (`start_control`).
                         let start_view_only = load_config(&app3).start_view_only;
+                        let pq = sess.is_pq().await;
                         let listed =
                             crate::trust::list_session(&app3, peer_pubkey.as_ref(), began, |by_user| {
-                                let view_only =
-                                    Arc::new(std::sync::atomic::AtomicBool::new(by_user || start_view_only));
-                                let blocked = Arc::new(std::sync::atomic::AtomicBool::new(by_user));
-                                state3.peers.lock().unwrap().insert(
+                                let mut peers = state3.peers.lock().unwrap();
+                                if state3.over.load(Ordering::SeqCst) {
+                                    return None;
+                                }
+                                let (view_only, blocked) =
+                                    start_control(&peers, peer_pubkey.as_ref(), auth_via, by_user, start_view_only);
+                                let view_only = Arc::new(AtomicBool::new(view_only));
+                                let blocked = Arc::new(AtomicBool::new(blocked));
+                                peers.insert(
                                     sid,
                                     PeerHandle {
                                         kick: kick.clone(),
                                         view_only: view_only.clone(),
                                         blocked: blocked.clone(),
                                         key: peer_pubkey,
+                                        peer: peer.clone(),
+                                        pq,
                                     },
                                 );
-                                (view_only, blocked)
+                                Some((view_only, blocked))
                             });
-                        let Some((view_only, blocked)) = listed else {
-                            log::info!("pulsar host: peer {peer} refused: its pairing was removed meanwhile");
+                        let Some((view_only, blocked)) = listed.flatten() else {
+                            log::info!("pulsar host: peer {peer} refused: its pairing was removed or hosting stopped meanwhile");
                             let _ = pulsar_core::service::send_bye_via(&sess.sender()).await;
                             return;
                         };
 
                         // Emit connected event (name not available from serve_with).
-                        let pq = sess.is_pq().await;
                         if !pq {
                             log::warn!("pulsar: incoming session from {peer} is not post-quantum (older Pulsar)");
                         }
@@ -1013,7 +1099,7 @@ pub async fn go_online<R: Runtime>(
 
                         // ── Stream handler ────────────────────────────────────
                         let app4 = app3.clone();
-                        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        let started = Arc::new(AtomicBool::new(false));
                         let started_s = started.clone();
                         let fec_kind_stream = fec_kind.clone();
                         let on_stream = move |req: pulsar_core::service::StreamReq, _addr: SocketAddr| {
@@ -1232,7 +1318,7 @@ pub async fn go_online<R: Runtime>(
                         });
                         data.on_pair = Box::new(make_on_pair(
                             app3.clone(),
-                            state3.clone(),
+                            state3.peers.clone(),
                             pair_sender,
                             peer.clone(),
                             beacon_id,
@@ -1398,8 +1484,8 @@ async fn projection_stopped<R: Runtime>(app: &AppHandle<R>) -> String {
 pub async fn go_offline<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
     let hs = app.state::<Mutex<Arc<HostState>>>().lock().unwrap().clone();
     hs.cancel.notify_one();
-    // Dropping the answers refuses the requests still open.
-    hs.pending.lock().unwrap().clear();
+    // Before the kicks: a session that is not listed yet finds this and stays out.
+    hs.retire();
 
     // Kick all active peers.
     let kick_handles: Vec<Arc<Notify>> = hs
@@ -1495,12 +1581,17 @@ pub async fn disconnect_session<R: Runtime>(app: AppHandle<R>, sid: u32) -> Resu
 
 // ── revoke_paired_device ──────────────────────────────────────────────────────
 
-/// End every live session of the device `key`, control first: nothing it still sends counts.
-fn end_sessions(peers: &HashMap<u32, PeerHandle>, key: &[u8; 32]) {
-    for p in peers.values().filter(|p| p.key.as_ref() == Some(key)) {
-        p.view_only.store(true, Ordering::Relaxed);
-        p.kick.notify_one();
-    }
+/// End every live session of the device `key`, control first: nothing it still sends counts. Off
+/// the list at once, so that a new one does not follow them (`start_control`).
+fn end_sessions(peers: &mut HashMap<u32, PeerHandle>, key: &[u8; 32]) {
+    peers.retain(|_, p| {
+        let ends = p.key.as_ref() == Some(key);
+        if ends {
+            p.view_only.store(true, Ordering::Relaxed);
+            p.kick.notify_one();
+        }
+        !ends
+    });
 }
 
 /// Settings → Paired devices: remove a device. Its live sessions end.
@@ -1510,7 +1601,7 @@ fn end_sessions(peers: &HashMap<u32, PeerHandle>, key: &[u8; 32]) {
 pub async fn revoke_paired_device<R: Runtime>(app: AppHandle<R>, key: String) -> bool {
     let Some(key) = crate::trust::parse_key(&key) else { return false };
     let hs = app.state::<Mutex<Arc<HostState>>>().lock().unwrap().clone();
-    crate::trust::remove_paired(&app, &key, || end_sessions(&hs.peers.lock().unwrap(), &key))
+    crate::trust::remove_paired(&app, &key, || end_sessions(&mut hs.peers.lock().unwrap(), &key))
 }
 
 // ── set_peer_control ──────────────────────────────────────────────────────────
@@ -1742,15 +1833,68 @@ mod codec_tests {
 mod control_tests {
     use super::*;
 
-    #[test]
-    fn a_block_covers_the_session_or_the_whole_device() {
-        let peer = |key: u8| PeerHandle {
+    fn peer(key: Option<u8>) -> PeerHandle {
+        PeerHandle {
             kick: Arc::new(Notify::new()),
             view_only: Arc::new(false.into()),
             blocked: Arc::new(false.into()),
-            key: Some([key; 32]),
-        };
-        let peers = HashMap::from([(1, peer(7)), (2, peer(7)), (3, peer(8))]);
+            key: key.map(|k| [k; 32]),
+            peer: String::new(),
+            pq: true,
+        }
+    }
+
+    #[test]
+    fn a_further_session_of_a_watching_device_only_watches() {
+        use AuthVia::*;
+        let peers = HashMap::from([(1, peer(Some(7))), (2, peer(None))]);
+        let start = |via, by_user, setting| start_control(&peers, Some(&[7; 32]), via, by_user, setting);
+        assert_eq!(start(Password, false, false), (false, false));
+        assert_eq!(start(Password, false, true), (true, false));
+        // Started without control: passed on, but not as a block by hand.
+        peers[&1].view_only.store(true, Ordering::Relaxed);
+        assert_eq!(start(Password, false, false), (true, false));
+        set_control(&peers, Some(1), None, false);
+        for via in [Password, Unattended, Paired] {
+            assert_eq!(start(via, false, false), (true, true));
+        }
+        // The user tapped Allow for the new one; a stored block still holds.
+        assert_eq!(start(Operator, false, false), (false, false));
+        assert_eq!(start(Operator, true, false), (true, true));
+        // Other devices, and one without a key, are not concerned.
+        set_control(&peers, Some(2), None, false);
+        assert_eq!(start_control(&peers, Some(&[8; 32]), Password, false, false), (false, false));
+        assert_eq!(start_control(&peers, None, Password, false, false), (false, false));
+    }
+
+    #[test]
+    fn a_block_by_hand_covers_the_device_when_it_pairs() {
+        let peers = HashMap::from([(1, peer(Some(7))), (2, peer(Some(7))), (3, peer(Some(8)))]);
+        assert_eq!(spread_block(&peers, &[7; 32], false), None);
+        peers[&1].view_only.store(true, Ordering::Relaxed);
+        assert_eq!(spread_block(&peers, &[7; 32], false), None, "only started without control");
+        // Blocked on one session, pairing asked on the other.
+        set_control(&peers, Some(1), None, false);
+        assert_eq!(spread_block(&peers, &[7; 32], false).map(|v| v.len()), Some(2));
+        assert!(peers[&2].view_only.load(Ordering::Relaxed) && !peers[&3].view_only.load(Ordering::Relaxed));
+        // The blocked session itself is gone from the list already.
+        assert_eq!(spread_block(&peers, &[9; 32], true), Some(vec![]));
+    }
+
+    #[tokio::test]
+    async fn nothing_is_asked_once_hosting_is_over() {
+        let hs = HostState::default();
+        let open = add_request(&hs, 1, true);
+        hs.retire();
+        assert!(open.await.is_err(), "an open request is refused");
+        // One that was still on its way to the sheet.
+        assert!(add_request(&hs, 2, true).await.is_err());
+        assert!(hs.pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_block_covers_the_session_or_the_whole_device() {
+        let peers = HashMap::from([(1, peer(Some(7))), (2, peer(Some(7))), (3, peer(Some(8)))]);
         let watching = || {
             let mut v: Vec<u32> =
                 peers.iter().filter(|(_, p)| p.view_only.load(Ordering::Relaxed)).map(|(s, _)| *s).collect();
@@ -1770,22 +1914,19 @@ mod control_tests {
 
     #[tokio::test]
     async fn a_removed_device_loses_control_and_every_session() {
-        let peer = |key: Option<[u8; 32]>| PeerHandle {
-            kick: Arc::new(Notify::new()),
-            view_only: Arc::new(false.into()),
-            blocked: Arc::new(false.into()),
-            key,
-        };
-        let peers =
-            HashMap::from([(1, peer(Some([7; 32]))), (2, peer(Some([7; 32]))), (3, peer(Some([8; 32]))), (4, peer(None))]);
-        end_sessions(&peers, &[7; 32]);
-        for (sid, p) in &peers {
-            let ends = *sid < 3;
-            assert_eq!(p.view_only.load(Ordering::Relaxed), ends);
+        let mut peers = HashMap::from([(1, peer(Some(7))), (2, peer(Some(7))), (3, peer(Some(8))), (4, peer(None))]);
+        // As the session tasks hold them.
+        let held: Vec<_> = peers.iter().map(|(s, p)| (*s, p.kick.clone(), p.view_only.clone(), p.blocked.clone())).collect();
+        end_sessions(&mut peers, &[7; 32]);
+        assert!(peers.len() == 2 && peers.contains_key(&3) && peers.contains_key(&4));
+        assert_eq!(start_control(&peers, Some(&[7; 32]), AuthVia::Password, false, false), (false, false), "it may log in again");
+        for (sid, kick, view_only, blocked) in held {
+            let ends = sid < 3;
+            assert_eq!(view_only.load(Ordering::Relaxed), ends);
             // The kick waits for a session that is not listening yet.
-            let kicked = tokio::time::timeout(std::time::Duration::from_millis(20), p.kick.notified()).await.is_ok();
+            let kicked = tokio::time::timeout(std::time::Duration::from_millis(20), kick.notified()).await.is_ok();
             assert_eq!(kicked, ends, "session {sid}");
-            assert!(!p.blocked.load(Ordering::Relaxed), "not a block by hand");
+            assert!(!blocked.load(Ordering::Relaxed), "not a block by hand");
         }
     }
 }
