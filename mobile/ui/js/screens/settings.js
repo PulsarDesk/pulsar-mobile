@@ -32,6 +32,7 @@ import { getPref, setPref, gamepadTarget, setGamepadTarget } from '../store/pref
 import { invoke, listen, hasTauri } from '../tauri.js';
 import { resolveFrameRate, refreshHz, resolveResolution } from './connect.js';
 import { connectedPads, pushGamepadTargets, pushDs5Enabled } from '../session/gamepad-monitor.js';
+import { esc, pairedRow, revokeText } from '../paired-list.js';
 import { RINGTONES, ringtone, setRingtone } from '../call.js';
 
 // ── Expose config module on window so i18n.js setLang can call setConfig ──────
@@ -886,7 +887,6 @@ function renderControllers() {
     });
   });
 }
-const escPaired = (v) => String(v).replace(/[<>&"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' }[c]));
 const fmtPairedDate = (ms) => {
   try { return new Date(ms).toLocaleString(lang || undefined, { dateStyle: 'medium', timeStyle: 'short' }); }
   catch (_) { return new Date(ms).toLocaleString(); }
@@ -904,36 +904,32 @@ async function renderPaired() {
     try { list = (await invoke('list_paired_devices', {})) || []; } catch (_) { list = []; }
   }
   if (!list.length) {
-    el.innerHTML = `<div class="pad-empty">${escPaired(t('m.settings.pairedEmpty'))}</div>`;
+    el.innerHTML = `<div class="pad-empty">${esc(t('m.settings.pairedEmpty'))}</div>`;
     return;
   }
-  el.innerHTML = list.map((d) => {
-    const name = escPaired(d.name || d.id || d.fingerprint);
-    const sub = [d.id ? escPaired(d.id) : '', escPaired(d.fingerprint)].filter(Boolean).join(' · ');
-    const since = d.pairedAt ? escPaired(t('m.settings.pairedSince', { d: fmtPairedDate(d.pairedAt) })) : '';
-    const seen = d.lastSeen ? escPaired(t('m.settings.pairedLastSeen', { d: fmtPairedDate(d.lastSeen) })) : '';
-    return `<div class="paired-item">
-      <div class="paired-meta">
-        <div class="paired-name">${name}</div>
-        <div class="paired-sub mono">${sub}</div>
-        <div class="paired-sub">${[since, seen].filter(Boolean).join(' · ')}</div>
-      </div>
-      <button class="btn btn-ghost paired-revoke" data-key="${escPaired(d.key)}">${escPaired(t('m.settings.pairedRevoke'))}</button>
-    </div>`;
-  }).join('');
-  el.querySelectorAll('.paired-revoke').forEach((btn, i) => {
+  el.innerHTML = list.map((d) => pairedRow(d, t, fmtPairedDate)).join('');
+  const device = (btn) => list.find((d) => d.key === btn.dataset.key);
+  el.querySelectorAll('.paired-revoke').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      const d = list[i];
-      const ok = await confirmRevokePaired(d.name || d.id || d.fingerprint || '');
-      if (!ok) return;
+      const d = device(btn);
+      if (!(await confirmRevokePaired(d))) return;
       try { await invoke('revoke_paired_device', { key: d.key }); } catch (_) {}
+      renderPaired();
+    });
+  });
+  // The user blocked its control on the My Device screen: give it back.
+  el.querySelectorAll('.paired-allow').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      try { await invoke('allow_paired_device', { key: device(btn).key }); }
+      catch (_) { showToast(t('m.settings.pairedAllowFailed')); }
       renderPaired();
     });
   });
 }
 
 /** Bottom-sheet confirm before removing a pairing. Resolves true only on explicit confirm. */
-function confirmRevokePaired(name) {
+function confirmRevokePaired(d) {
   return new Promise((resolve) => {
     const backdrop = document.createElement('div');
     backdrop.className = 'sheet-backdrop';
@@ -943,11 +939,11 @@ function confirmRevokePaired(name) {
     sheet.setAttribute('aria-modal', 'true');
     sheet.innerHTML = `
       <div class="sheet-handle"></div>
-      <div style="font-size:17px;font-weight:700;margin:4px 2px 8px;">${escPaired(t('m.settings.pairedRevokeTitle'))}</div>
-      <div style="font-size:14px;color:var(--text-muted);line-height:1.45;margin:0 2px 18px;">${escPaired(t('m.settings.pairedRevokeConfirm', { name }))}</div>
+      <div style="font-size:17px;font-weight:700;margin:4px 2px 8px;">${esc(t('m.settings.pairedRevokeTitle'))}</div>
+      <div style="font-size:14px;color:var(--text-muted);line-height:1.45;margin:0 2px 18px;">${esc(revokeText(d, t))}</div>
       <div style="display:flex;gap:10px;">
-        <button class="btn btn-ghost" style="flex:1" id="pr-cancel">${escPaired(t('m.common.cancel'))}</button>
-        <button class="btn" style="flex:1;background:var(--danger);color:oklch(0.99 0 0)" id="pr-ok">${escPaired(t('m.settings.pairedRevoke'))}</button>
+        <button class="btn btn-ghost" style="flex:1" id="pr-cancel">${esc(t('m.common.cancel'))}</button>
+        <button class="btn" style="flex:1;background:var(--danger);color:oklch(0.99 0 0)" id="pr-ok">${esc(t('m.settings.pairedRevoke'))}</button>
       </div>`;
     document.body.appendChild(backdrop);
     document.body.appendChild(sheet);
@@ -1554,7 +1550,10 @@ registerScreen({
     .paired-meta { flex: 1; min-width: 0; }
     .paired-name { font-size: 15px; font-weight: 600; color: var(--text); word-break: break-word; }
     .paired-sub { font-size: 12px; color: var(--text-muted); word-break: break-all; margin-top: 2px; }
-    .paired-revoke { flex: none; padding: 10px 14px; font-size: 13px; color: var(--danger); border-color: var(--danger); }
+    .paired-blocked { font-size: 12px; font-weight: 600; color: var(--danger); margin-top: 4px; }
+    .paired-actions { flex: none; display: flex; flex-direction: column; gap: 8px; max-width: 45%; }
+    .paired-actions .btn { padding: 10px 14px; font-size: 13px; min-height: 44px; }
+    .paired-revoke { color: var(--danger); border-color: var(--danger); }
 
     /* Settings save toast */
     #settings-toast {

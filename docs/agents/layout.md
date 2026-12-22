@@ -37,7 +37,10 @@ Part of the pulsar-mobile agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
   `IDENTITY_CHANGED:<id>`, only the user's "trust the new key" → `forget_peer` clears it;
   UI: `ui/js/trust-guard.js`), `paired_devices.json` (clients this phone trusts as host: no
   OTP, no approval sheet; pairing asks on the approval sheet unless the session proved a
-  password and has control; Settings → Paired devices lists / revokes) and `device_creds.json` (client: the
+  password and has control; Settings → Paired devices lists / revokes. A control block set on a
+  paired device is kept there: all its sessions start blocked, however they get in, until the user
+  allows control in the connection list or in that list, or removes the pairing. A device that
+  unpairs itself stays in `left_blocked`, not trusted, so it cannot shed the block) and `device_creds.json` (client: the
   host accepted our `pair_device`; Devices → ⋮ → Pair / Unpair).
   guess_limit.rs: limits on guessing the connect password of this phone as host (per source
   address, plus a total), counted before the check and refunded when it was right. Clients that

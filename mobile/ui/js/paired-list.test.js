@@ -1,0 +1,52 @@
+import { describe, expect, it } from 'bun:test';
+import { pairedRow, revokeText } from './paired-list.js';
+import en from './i18n/en.js';
+import kk from './i18n/kk.js';
+import ru from './i18n/ru.js';
+import tr from './i18n/tr.js';
+import zh from './i18n/zh.js';
+
+const t = (key, vars = {}) => en[key].replace(/\{(\w+)\}/g, (_, v) => vars[v]);
+const date = (ms) => `day ${ms}`;
+const device = { key: 'ab', fingerprint: 'abab', name: 'Laptop', id: '123', pairedAt: 1, lastSeen: 2, blocked: false, paired: true };
+
+describe('paired devices list', () => {
+	it('shows a block and offers to lift it', () => {
+		const html = pairedRow({ ...device, blocked: true }, t, date);
+		expect(html).toContain('Control blocked until you allow it');
+		expect(html).toContain('paired-allow');
+		expect(html).toContain('paired-revoke');
+		expect(html).not.toContain('It removed the pairing itself');
+	});
+
+	it('has nothing to allow without a block', () => {
+		const html = pairedRow(device, t, date);
+		expect(html).not.toContain('paired-allow');
+		expect(html).not.toContain('paired-blocked');
+	});
+
+	it('says when only the block is left', () => {
+		expect(pairedRow({ ...device, blocked: true, paired: false }, t, date)).toContain('It removed the pairing itself');
+	});
+
+	it('escapes the name a device chose', () => {
+		const html = pairedRow({ ...device, name: '<img src=x>"', blocked: true }, t, date);
+		expect(html).not.toContain('<img');
+		expect(html).not.toContain('>"');
+	});
+
+	it('says that removing the pairing lifts the block', () => {
+		expect(revokeText(device, t)).not.toContain('control block');
+		expect(revokeText({ ...device, blocked: true }, t)).toContain('This also removes its control block.');
+	});
+
+	it('is translated', () => {
+		for (const cat of [kk, ru, tr, zh]) {
+			for (const key of ['Allow', 'AllowFailed', 'Blocked', 'Left', 'RevokeBlocked']) {
+				const text = cat[`m.settings.paired${key}`];
+				expect(text).toBeTruthy();
+				expect(text).not.toBe(en[`m.settings.paired${key}`]);
+			}
+		}
+	});
+});
