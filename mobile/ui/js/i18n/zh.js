@@ -312,6 +312,8 @@ export default {
 	"m.relayAuth.connect": "连接",
 	"m.relayAuth.cancel": "取消",
 	"m.relayAuth.failed": "中继验证失败，密码或双重验证码有误。",
+	"m.relayAuth.throttled": "由于失败次数过多，中继在几分钟内不会验证来自你所在网络的登录。密码可能是正确的，请稍后重试。",
+	"m.relayAuth.full": "中继为你所在网络服务的设备已达上限。请稍后重试或使用其他中继。",
 	"settings.connMethod": "连接方式",
 	"settings.connMethodDesc": "建议选择“自动”。Pulsar 会优先尝试 P2P 直连，失败时通过中继连接。",
 	"settings.modeAuto": "自动",

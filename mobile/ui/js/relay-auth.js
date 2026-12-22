@@ -14,6 +14,18 @@
 
 import { t } from './i18n.js';
 
+/**
+ * What to say when the relay answered but did not take this device (net.rs `refusal`), or null.
+ * Neither case is about what the user typed, so there is no prompt.
+ * @param {unknown} raw an error, or go_online's `relay`
+ */
+export function relayRefusalText(raw) {
+  const m = String(raw).toUpperCase();
+  if (m.includes('RELAY_AUTH_THROTTLED')) return t('m.relayAuth.throttled');
+  if (m.includes('RELAY_FULL')) return t('m.relayAuth.full');
+  return null;
+}
+
 /** Parse `RELAY_AUTH_REQUIRED:<bool>:<bool>` out of a backend error string. */
 function parseAuthRequired(msg) {
   const m = /RELAY_AUTH_REQUIRED:(\w+):(\w+)/.exec(msg);

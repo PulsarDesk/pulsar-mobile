@@ -331,7 +331,7 @@ import {
 import { doConnect } from './connect.js';
 import { invoke, hasTauri } from '../tauri.js';
 import { relay, netmode, deviceName } from '../store/config.js';
-import { withRelayAuth } from '../relay-auth.js';
+import { withRelayAuth, relayRefusalText } from '../relay-auth.js';
 import { toast, hideToast } from '../toast.js';
 import { identityChangedId, confirmIdentityChange } from '../trust-guard.js';
 
@@ -384,7 +384,7 @@ async function pairDevice(id) {
       if (await confirmIdentityChange(changedId, relay())) return pairDevice(id);
       return;
     }
-    toast(t('m.pair.failed', { e: String(e && e.message ? e.message : e) }));
+    toast(relayRefusalText(e) ?? t('m.pair.failed', { e: String(e && e.message ? e.message : e) }));
   }
 }
 

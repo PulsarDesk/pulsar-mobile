@@ -114,6 +114,8 @@ pub struct SharedNodeInner {
     /// The relay's advertised E2E policy learned at registration (v4). Pulsar always
     /// encrypts; this drives the "E2E zorunlu" UI indicator only.
     pub e2e_required: bool,
+    /// The relay answered, but did not take this device: see [`refusal`].
+    pub refused: Option<&'static str>,
 }
 
 /// Build [`RelayCreds`] for a registration against `relay_label` (the relay address as
@@ -166,6 +168,22 @@ fn map_register_err(e: ConnError) -> String {
     }
 }
 
+/// Why the relay did not take this device although it answered, as the JS layer knows it; `None` for
+/// any other error. Neither is about what the user typed, so no prompt: the node stays usable on the
+/// LAN, and the next connect or go_online asks the relay again.
+fn refusal(e: &ConnError) -> Option<&'static str> {
+    match e {
+        ConnError::RelayAuthThrottled => Some("RELAY_AUTH_THROTTLED"),
+        ConnError::RelayFull => Some("RELAY_FULL"),
+        _ => None,
+    }
+}
+
+/// See [`refusal`]: of the last registration, `None` when it worked.
+pub(crate) async fn relay_refusal<R: Runtime>(app: &AppHandle<R>) -> Option<&'static str> {
+    app.state::<SharedNode>().0.lock().await.as_ref()?.refused
+}
+
 /// Return the shared node, binding + registering it on the FIRST call. Later callers
 /// reuse the existing node when they request the SAME relay + network mode (the hot
 /// path — both roles read the same persisted `Config`, so they agree and the node is
@@ -201,6 +219,7 @@ pub(crate) async fn get_or_create_node<R: Runtime>(
                 match inner.node.register().await {
                     Ok(id) => {
                         inner.my_id = id;
+                        inner.refused = None;
                         inner.e2e_required = inner.node.relay_e2e_required().await;
                         persist_issued_key(app, relay_label, &inner.node).await;
                     }
@@ -208,6 +227,7 @@ pub(crate) async fn get_or_create_node<R: Runtime>(
                         return Err(map_register_err(e));
                     }
                     Err(e) => {
+                        inner.refused = refusal(&e);
                         log::info!("pulsar: relay register retry failed ({e:?}) — staying offline");
                     }
                 }
@@ -234,6 +254,7 @@ pub(crate) async fn get_or_create_node<R: Runtime>(
     // marks "no relay id yet"; a later go_online retries registration (see the reuse path
     // above). Previously a register failure `?`-returned here and dropped the node, so a
     // relay outage killed even relay-less direct connects + hosting.
+    let mut refused = None;
     let (my_id, e2e_required) = match node.register().await {
         Ok(id) => {
             persist_issued_key(app, relay_label, &node).await;
@@ -249,11 +270,13 @@ pub(crate) async fn get_or_create_node<R: Runtime>(
                 relay_addr,
                 mode,
                 e2e_required: false,
+                refused: None,
             });
             return Err(map_register_err(e));
         }
         Err(e) => {
-            log::info!("pulsar: relay unreachable ({e:?}) — offline mode, node still bound + serving");
+            refused = refusal(&e);
+            log::info!("pulsar: not registered with the relay ({e:?}) — offline mode, node still bound + serving");
             (DeviceId(0), false)
         }
     };
@@ -263,6 +286,7 @@ pub(crate) async fn get_or_create_node<R: Runtime>(
         relay_addr,
         mode,
         e2e_required,
+        refused,
     });
     Ok((node, my_id))
 }

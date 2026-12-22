@@ -1037,7 +1037,14 @@ async fn connect_target<R: Runtime>(
     let dev_id = DeviceId::parse(target)
         .ok_or_else(|| format!("bad target (not a device id, IP, or host): {target}"))?;
     let pinned = crate::trust::known_peer_key(app, relay, &dev_id);
-    let sess = node.connect_pinned(dev_id, pinned).await.map_err(|e| {
+    let connected = node.connect_pinned(dev_id, pinned).await;
+    if let Err(pulsar_core::ConnError::NotRegistered) = connected {
+        // Not known to the relay, because it did not take this device: say why.
+        if let Some(why) = crate::net::relay_refusal(app).await {
+            return Err(why.into());
+        }
+    }
+    let sess = connected.map_err(|e| {
         if matches!(e, pulsar_core::ConnError::IdentityChanged(_)) {
             log::warn!("pulsar: host key for {} differs from the pinned one — refusing", dev_id.grouped());
             crate::trust::identity_changed_err(&dev_id)

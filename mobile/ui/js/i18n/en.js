@@ -312,6 +312,8 @@ export default {
 	"m.relayAuth.connect": "Connect",
 	"m.relayAuth.cancel": "Cancel",
 	"m.relayAuth.failed": "Relay authentication failed — wrong password or 2FA code.",
+	"m.relayAuth.throttled": "The relay does not check logins from your network for a few minutes, because too many failed. Your password may be right: try again later.",
+	"m.relayAuth.full": "The relay already serves too many devices from your network. Try again later or use another relay.",
 	"settings.connMethod": "Connection method",
 	"settings.connMethodDesc": "Recommended: Automatic. Pulsar tries direct P2P first and falls back to the relay if that fails.",
 	"settings.modeAuto": "Automatic",

@@ -18,7 +18,7 @@
 import { invoke } from '../tauri.js';
 import { t } from '../i18n.js';
 import { relay, netmode, deviceName } from '../store/config.js';
-import { withRelayAuth } from '../relay-auth.js';
+import { withRelayAuth, relayRefusalText } from '../relay-auth.js';
 import { identityChangedId, confirmIdentityChange } from '../trust-guard.js';
 
 let _overlay = null; // live overlay root (null when closed)
@@ -117,7 +117,7 @@ export function openGamesFetch(target, slot = 0) {
         if (await confirmIdentityChange(changedId, relay())) openGamesFetch(target, slot);
         return;
       }
-      renderError(el, String(e && e.message ? e.message : e));
+      renderError(el, relayRefusalText(e) ?? String(e && e.message ? e.message : e));
     });
 }
 

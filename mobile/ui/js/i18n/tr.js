@@ -312,6 +312,8 @@ export default {
 	"m.relayAuth.connect": "Bağlan",
 	"m.relayAuth.cancel": "Vazgeç",
 	"m.relayAuth.failed": "Relay kimlik doğrulaması başarısız — şifre veya 2FA kodu yanlış.",
+	"m.relayAuth.throttled": "Relay, ağından çok fazla başarısız giriş olduğu için birkaç dakika boyunca giriş kontrol etmiyor. Parolan doğru olabilir, sonra tekrar dene.",
+	"m.relayAuth.full": "Relay, ağındaki cihazlar için sınırına ulaştı. Sonra tekrar dene veya başka bir relay kullan.",
 	"settings.connMethod": "Bağlantı yöntemi",
 	"settings.connMethodDesc": "Önerilen: Otomatik. Pulsar önce doğrudan P2P dener, başarısız olursa relay'e düşer.",
 	"settings.modeAuto": "Otomatik",

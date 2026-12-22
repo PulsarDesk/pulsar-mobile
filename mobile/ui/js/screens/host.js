@@ -35,7 +35,7 @@ import { t } from '../i18n.js';
 import { toast } from '../toast.js';
 import { getConfig } from '../store/config.js';
 import { otpSwitch } from '../otp-rule.js';
-import { withRelayAuth } from '../relay-auth.js';
+import { withRelayAuth, relayRefusalText } from '../relay-auth.js';
 import { ApprovalQueue, requestFrom, passwordNote } from '../approval-queue.js';
 import { copyList } from '../copies.js';
 import { callFor, callAction, primaryAction, onCalls, callable } from '../call.js';
@@ -466,6 +466,9 @@ async function doGoOnline() {
 			renderOtp();
 			// Start elapsed counter.
 			startElapsedCounter();
+			// Reachable on the local network only, and not for want of a connection.
+			const refusal = relayRefusalText(r.relay);
+			if (refusal) showToast(refusal, 7000);
 		} else {
 			showToast(t('m.error'));
 		}

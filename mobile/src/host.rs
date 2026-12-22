@@ -486,6 +486,8 @@ pub struct OnlineResult {
     /// peers can still reach without the relay. Empty when registered online (the 9-digit
     /// `id` is the identifier then). `id` is 0 (< `DeviceId::MIN`) whenever this is set.
     pub addr: String,
+    /// Offline although the relay answered: `RELAY_FULL` or `RELAY_AUTH_THROTTLED`, else empty.
+    pub relay: &'static str,
 }
 
 // ── Auth approval race (30-second auto-deny) ──────────────────────────────────
@@ -1540,7 +1542,8 @@ pub async fn go_online<R: Runtime>(
     } else {
         String::new()
     };
-    Ok(OnlineResult { ok: true, id: id.0, password, addr })
+    let relay = crate::net::relay_refusal(&app).await.unwrap_or_default();
+    Ok(OnlineResult { ok: true, id: id.0, password, addr, relay })
 }
 
 /// Resolves (with the viewer-facing reason) once the plugin reports that the screen

@@ -25,7 +25,7 @@ import { registerScreen }                                  from '../router.js';
 import { invoke, listen, hasTauri }                        from '../tauri.js';
 import { t }                                               from '../i18n.js';
 import { relay, netmode, deviceName, codec, quality, getConfig } from '../store/config.js';
-import { withRelayAuth } from '../relay-auth.js';
+import { withRelayAuth, relayRefusalText } from '../relay-auth.js';
 import { isSaved, savedPeers }                              from '../store/peers.js';
 import { getPeerMeta, setPeerName, setPeerImage }          from '../store/peerMeta.js';
 import { getPref }                                         from '../store/prefs.js';
@@ -146,6 +146,8 @@ function friendlyConnectError(raw) {
 	// relay_auth_required never reaches here any more — withRelayAuth turns it into the
 	// credential prompt. A `failed` that escapes means the user gave up on the sheet.
 	if (m.includes('relay_auth_failed'))                      return t('m.relayAuth.failed');
+	const refusal = relayRefusalText(m);
+	if (refusal)                                              return refusal;
 	if (m.includes(CONN_TIMEOUT_MARKER))                      return t('connErr.timeout');
 	if (m.includes('peer-outdated'))                          return t('connErr.peerOutdated');
 	if (m.includes('host-caps-missing'))                      return t('connErr.hostCaps');

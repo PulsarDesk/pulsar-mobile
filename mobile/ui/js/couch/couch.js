@@ -13,7 +13,7 @@ import { t, lang } from '../i18n.js';
 import { invoke } from '../tauri.js';
 import { getPref } from '../store/prefs.js';
 import { relay, netmode, deviceName } from '../store/config.js';
-import { withRelayAuth } from '../relay-auth.js';
+import { withRelayAuth, relayRefusalText } from '../relay-auth.js';
 import { identityChangedId, confirmIdentityChange } from '../trust-guard.js';
 import { premount } from '../router.js';
 import { setNavHooks, padFocus, padCurrent, padBack } from '../gamepad-nav.js';
@@ -151,7 +151,7 @@ function fetchLib(id) {
 				if (await confirmIdentityChange(changedId, relay())) { inflight.delete(id); return fetchLib(id); }
 				return;
 			}
-			S.errors[id] = String(e && e.message ? e.message : e);
+			S.errors[id] = relayRefusalText(e) ?? String(e && e.message ? e.message : e);
 		})
 		.finally(() => { S.busy[id] = false; inflight.delete(id); render(); });
 	inflight.set(id, p);
