@@ -714,7 +714,7 @@ export default {
 	"m.settings.pairedEmpty": "Нет связанных устройств.",
 	"m.settings.pairedRevoke": "Удалить",
 	"m.settings.pairedRevokeTitle": "Удалить связь",
-	"m.settings.pairedRevokeConfirm": "Удалить связь с {name}? При следующем подключении снова понадобится пароль.",
+	"m.settings.pairedRevokeConfirm": "Удалить связь с {name}? Если устройство сейчас подключено, его сеанс завершится. При следующем подключении снова понадобится пароль.",
 	"m.settings.pairedSince": "Связано: {d}",
 	"m.settings.pairedLastSeen": "Последнее подключение: {d}",
 	"m.settings.pairedBlocked": "Управление запрещено, пока вы его не разрешите",

@@ -636,14 +636,14 @@ fn make_on_pair<R: Runtime>(
                 } else {
                     name
                 };
-                let control = !view_only.load(Ordering::Relaxed);
-                match crate::trust::pair_decision(via, control, crate::trust::is_paired(&app, &key)) {
-                    crate::trust::PairDecision::Accept => {
-                        crate::trust::add_paired(&app, &key, &name, &label, || blocked.load(Ordering::Relaxed));
+                let control = || !view_only.load(Ordering::Relaxed);
+                let by_user = || blocked.load(Ordering::Relaxed);
+                match crate::trust::add_unasked(&app, &key, &name, &label, via, control, by_user) {
+                    true => {
                         *st = PairState::Done(true, String::new());
                         reply(&sender, true, String::new());
                     }
-                    crate::trust::PairDecision::AskOperator => {
+                    false => {
                         *st = PairState::Pending;
                         drop(st);
                         let (app, host_state, sender, state) =
@@ -784,6 +784,7 @@ pub async fn go_online<R: Runtime>(
                     let unatt = unattended;
 
                     tauri::async_runtime::spawn(async move {
+                        let began = std::time::Instant::now();
                         // Identify the peer by their UDP address.
                         let peer = sess.peer_addr()
                             .await
@@ -836,8 +837,8 @@ pub async fn go_online<R: Runtime>(
                         // So does every session of a paired device whose control the user
                         // blocked, however it got in.
                         let start_view_only = load_config(&app3).start_view_only;
-                        let (view_only, blocked) =
-                            crate::trust::list_session(&app3, peer_pubkey.as_ref(), |by_user| {
+                        let listed =
+                            crate::trust::list_session(&app3, peer_pubkey.as_ref(), began, |by_user| {
                                 let view_only =
                                     Arc::new(std::sync::atomic::AtomicBool::new(by_user || start_view_only));
                                 let blocked = Arc::new(std::sync::atomic::AtomicBool::new(by_user));
@@ -852,6 +853,11 @@ pub async fn go_online<R: Runtime>(
                                 );
                                 (view_only, blocked)
                             });
+                        let Some((view_only, blocked)) = listed else {
+                            log::info!("pulsar host: peer {peer} refused: its pairing was removed meanwhile");
+                            let _ = pulsar_core::service::send_bye_via(&sess.sender()).await;
+                            return;
+                        };
 
                         // Emit connected event (name not available from serve_with).
                         let pq = sess.is_pq().await;
@@ -1487,6 +1493,26 @@ pub async fn disconnect_session<R: Runtime>(app: AppHandle<R>, sid: u32) -> Resu
     Ok(())
 }
 
+// ── revoke_paired_device ──────────────────────────────────────────────────────
+
+/// End every live session of the device `key`, control first: nothing it still sends counts.
+fn end_sessions(peers: &HashMap<u32, PeerHandle>, key: &[u8; 32]) {
+    for p in peers.values().filter(|p| p.key.as_ref() == Some(key)) {
+        p.view_only.store(true, Ordering::Relaxed);
+        p.kick.notify_one();
+    }
+}
+
+/// Settings → Paired devices: remove a device. Its live sessions end.
+///
+/// JS: `invoke('revoke_paired_device', { key })` → whether an entry was removed.
+#[tauri::command]
+pub async fn revoke_paired_device<R: Runtime>(app: AppHandle<R>, key: String) -> bool {
+    let Some(key) = crate::trust::parse_key(&key) else { return false };
+    let hs = app.state::<Mutex<Arc<HostState>>>().lock().unwrap().clone();
+    crate::trust::remove_paired(&app, &key, || end_sessions(&hs.peers.lock().unwrap(), &key))
+}
+
 // ── set_peer_control ──────────────────────────────────────────────────────────
 
 /// Allow or block remote control for one connected session (`sid`). Blocked = view-only:
@@ -1740,5 +1766,26 @@ mod control_tests {
         assert_eq!(set_control(&peers, None, Some(&[7; 32]), true).len(), 2);
         assert!(watching().is_empty());
         assert!(set_control(&peers, None, Some(&[9; 32]), true).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_removed_device_loses_control_and_every_session() {
+        let peer = |key: Option<[u8; 32]>| PeerHandle {
+            kick: Arc::new(Notify::new()),
+            view_only: Arc::new(false.into()),
+            blocked: Arc::new(false.into()),
+            key,
+        };
+        let peers =
+            HashMap::from([(1, peer(Some([7; 32]))), (2, peer(Some([7; 32]))), (3, peer(Some([8; 32]))), (4, peer(None))]);
+        end_sessions(&peers, &[7; 32]);
+        for (sid, p) in &peers {
+            let ends = *sid < 3;
+            assert_eq!(p.view_only.load(Ordering::Relaxed), ends);
+            // The kick waits for a session that is not listening yet.
+            let kicked = tokio::time::timeout(std::time::Duration::from_millis(20), p.kick.notified()).await.is_ok();
+            assert_eq!(kicked, ends, "session {sid}");
+            assert!(!p.blocked.load(Ordering::Relaxed), "not a block by hand");
+        }
     }
 }

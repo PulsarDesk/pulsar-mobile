@@ -714,7 +714,7 @@ export default {
 	"m.settings.pairedEmpty": "Eşleşmiş cihaz yok.",
 	"m.settings.pairedRevoke": "Kaldır",
 	"m.settings.pairedRevokeTitle": "Eşleşmeyi kaldır",
-	"m.settings.pairedRevokeConfirm": "{name} ile eşleşme kaldırılsın mı? Bir sonraki bağlantısında yeniden şifre gerekecek.",
+	"m.settings.pairedRevokeConfirm": "{name} ile eşleşme kaldırılsın mı? Şu an bağlıysa oturumu sonlanır. Bir sonraki bağlantısında yeniden şifre gerekecek.",
 	"m.settings.pairedSince": "Eşleşme: {d}",
 	"m.settings.pairedLastSeen": "Son bağlantı: {d}",
 	"m.settings.pairedBlocked": "Sen izin verene kadar kontrol engelli",

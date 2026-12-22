@@ -714,7 +714,7 @@ export default {
 	"m.settings.pairedEmpty": "No paired devices.",
 	"m.settings.pairedRevoke": "Remove",
 	"m.settings.pairedRevokeTitle": "Remove pairing",
-	"m.settings.pairedRevokeConfirm": "Remove the pairing with {name}? It will need a password again next time it connects.",
+	"m.settings.pairedRevokeConfirm": "Remove the pairing with {name}? If it is connected now, its session ends. It will need a password again next time it connects.",
 	"m.settings.pairedSince": "Paired: {d}",
 	"m.settings.pairedLastSeen": "Last connected: {d}",
 	"m.settings.pairedBlocked": "Control blocked until you allow it",

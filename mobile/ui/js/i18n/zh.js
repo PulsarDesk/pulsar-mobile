@@ -703,7 +703,7 @@ export default {
 	"m.settings.pairedEmpty": "暂无已配对设备。",
 	"m.settings.pairedRevoke": "移除",
 	"m.settings.pairedRevokeTitle": "移除配对",
-	"m.settings.pairedRevokeConfirm": "要取消与 {name} 的配对吗？下次连接时需要重新输入密码。",
+	"m.settings.pairedRevokeConfirm": "要取消与 {name} 的配对吗？如果它当前已连接，会话将结束。下次连接时需要重新输入密码。",
 	"m.settings.pairedSince": "配对时间 {d}",
 	"m.settings.pairedLastSeen": "上次连接 {d}",
 	"m.settings.pairedBlocked": "已禁止控制，直到你允许",

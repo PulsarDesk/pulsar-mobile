@@ -40,6 +40,11 @@ describe('paired devices list', () => {
 		expect(revokeText({ ...device, blocked: true }, t)).toContain('This also removes its control block.');
 	});
 
+	it('says that a connected device is disconnected', () => {
+		const ends = [[en, 'its session ends'], [tr, 'oturumu sonlanır'], [ru, 'сеанс завершится'], [kk, 'сеансы аяқталады'], [zh, '会话将结束']];
+		for (const [cat, text] of ends) expect(cat['m.settings.pairedRevokeConfirm']).toContain(text);
+	});
+
 	it('is translated', () => {
 		for (const cat of [kk, ru, tr, zh]) {
 			for (const key of ['Allow', 'AllowFailed', 'Blocked', 'Left', 'RevokeBlocked']) {

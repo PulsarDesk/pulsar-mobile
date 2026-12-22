@@ -22,7 +22,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
@@ -407,6 +408,20 @@ pub(crate) fn touch_paired<R: Runtime>(app: &AppHandle<R>, key: &[u8; 32]) {
     }
 }
 
+/// [`add_paired`] when [`pair_decision`] says so. Decided and stored under one lock, so a removal
+/// happens before it (and is seen) or after it (and takes the key off again).
+pub(crate) fn add_unasked<R: Runtime>(
+    app: &AppHandle<R>,
+    key: &[u8; 32],
+    name: &str,
+    id: &str,
+    via: AuthVia,
+    control: impl FnOnce() -> bool,
+    blocked: impl FnOnce() -> bool,
+) -> bool {
+    add_if(app, key, name, id, |s| pair_decision(via, control(), s.is_trusted(key)) == PairDecision::Accept, blocked)
+}
+
 /// Trust the key. `blocked`: the user blocked this session's control before it paired, so the
 /// block is kept with the pairing from now on.
 pub(crate) fn add_paired<R: Runtime>(
@@ -416,10 +431,24 @@ pub(crate) fn add_paired<R: Runtime>(
     id: &str,
     blocked: impl FnOnce() -> bool,
 ) {
+    add_if(app, key, name, id, |_| true, blocked);
+}
+
+fn add_if<R: Runtime>(
+    app: &AppHandle<R>,
+    key: &[u8; 32],
+    name: &str,
+    id: &str,
+    may: impl FnOnce(&TrustStore) -> bool,
+    blocked: impl FnOnce() -> bool,
+) -> bool {
     let path = store_path(app);
     {
         let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut s = TrustStore::load(&path);
+        if !may(&s) {
+            return false;
+        }
         s.add(key, name, id, now_ms());
         if blocked() {
             s.set_blocked(key, true);
@@ -428,6 +457,7 @@ pub(crate) fn add_paired<R: Runtime>(
     }
     log::info!("pulsar host: pairing — client key trusted ({id}, {})", fingerprint(&key_hex(key)));
     let _ = app.emit("paired-devices-changed", ());
+    true
 }
 
 /// `password_clients.json` (host): client keys that proved the connect password. Not trusted,
@@ -451,14 +481,19 @@ pub(crate) fn note_password_client<R: Runtime>(app: &AppHandle<R>, key: &[u8; 32
 }
 
 /// List a new session under the store's lock. `list` gets whether the user blocked this device's
-/// control: a block set at the same moment is either seen here or finds the session listed.
+/// control: a block set at the same moment is either seen here or finds the session listed. `None`:
+/// the user removed the device since the session `began` to connect, so it must not come in.
 pub(crate) fn list_session<R: Runtime, T>(
     app: &AppHandle<R>,
     key: Option<&[u8; 32]>,
+    began: Instant,
     list: impl FnOnce(bool) -> T,
-) -> T {
+) -> Option<T> {
     let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    list(key.is_some_and(|k| TrustStore::load(&store_path(app)).is_blocked(k)))
+    if key.is_some_and(|k| revoked_since(k, began)) {
+        return None;
+    }
+    Some(list(key.is_some_and(|k| TrustStore::load(&store_path(app)).is_blocked(k))))
 }
 
 /// The user blocks (`on`) or allows a device's control. A paired one keeps that across
@@ -498,9 +533,32 @@ fn set_block_in(path: &Path, key: Option<&[u8; 32]>, on: bool, live: impl FnOnce
     Ok(true)
 }
 
-/// The phone's user removes the device: its block goes too.
-pub(crate) fn remove_paired<R: Runtime>(app: &AppHandle<R>, key_hex: &str) -> bool {
-    forget(app, |s| s.remove_hex(key_hex))
+/// Keys the user removed, and when: a session still being let in is refused ([`list_session`]).
+static REVOKED: LazyLock<Mutex<HashMap<[u8; 32], Instant>>> = LazyLock::new(Default::default);
+/// Longer than letting a session in can take.
+const REVOKED_KEPT: Duration = Duration::from_secs(600);
+
+fn note_revoked(key: &[u8; 32]) {
+    let mut g = REVOKED.lock().unwrap_or_else(|e| e.into_inner());
+    g.retain(|_, at| at.elapsed() < REVOKED_KEPT);
+    g.insert(*key, Instant::now());
+}
+
+fn revoked_since(key: &[u8; 32], began: Instant) -> bool {
+    REVOKED.lock().unwrap_or_else(|e| e.into_inner()).get(key).is_some_and(|at| *at >= began)
+}
+
+/// The phone's user removes the device: its block goes too. `end` ends its live sessions, under the
+/// store's lock.
+pub(crate) fn remove_paired<R: Runtime>(app: &AppHandle<R>, key: &[u8; 32], end: impl FnOnce()) -> bool {
+    forget(app, |s| {
+        let removed = s.remove_hex(&key_hex(key));
+        if removed {
+            note_revoked(key);
+            end();
+        }
+        removed
+    })
 }
 
 /// The device's own wish (`Unpair`): it must not lift a block (`TrustStore::leave`).
@@ -563,12 +621,6 @@ pub fn list_paired_devices<R: Runtime>(app: AppHandle<R>) -> Vec<PairedView> {
             paired,
         })
         .collect()
-}
-
-/// JS: `invoke('revoke_paired_device', { key })` → whether an entry was removed.
-#[tauri::command]
-pub fn revoke_paired_device<R: Runtime>(app: AppHandle<R>, key: String) -> bool {
-    remove_paired(&app, &key)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -799,6 +851,16 @@ mod tests {
         assert!(TrustStore::load(&p).is_blocked(&A));
         assert_eq!(set(Some(&A), false), (Ok(true), true));
         assert!(!TrustStore::load(&p).is_blocked(&A) && TrustStore::load(&p).is_trusted(&A));
+    }
+
+    #[test]
+    fn a_removal_is_remembered_for_sessions_still_connecting() {
+        let (key, before) = ([0x5A; 32], Instant::now());
+        assert!(!revoked_since(&key, before));
+        note_revoked(&key);
+        assert!(revoked_since(&key, before) && !revoked_since(&A, before));
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(!revoked_since(&key, Instant::now()), "one that begins later is judged by the list alone");
     }
 
     /// A file of an older Pulsar loads as it is and is written back the same.

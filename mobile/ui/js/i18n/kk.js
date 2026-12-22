@@ -714,7 +714,7 @@ export default {
 	"m.settings.pairedEmpty": "Жұпталған құрылғы жоқ.",
 	"m.settings.pairedRevoke": "Жою",
 	"m.settings.pairedRevokeTitle": "Жұпты жою",
-	"m.settings.pairedRevokeConfirm": "{name} құрылғысымен жұп жойылсын ба? Келесі қосылғанда оған қайтадан құпиясөз керек болады.",
+	"m.settings.pairedRevokeConfirm": "{name} құрылғысымен жұп жойылсын ба? Ол қазір қосылып тұрса, сеансы аяқталады. Келесі қосылғанда оған қайтадан құпиясөз керек болады.",
 	"m.settings.pairedSince": "Жұпталды: {d}",
 	"m.settings.pairedLastSeen": "Соңғы қосылым: {d}",
 	"m.settings.pairedBlocked": "Рұқсат бергеніңізше басқаруға тыйым салынған",

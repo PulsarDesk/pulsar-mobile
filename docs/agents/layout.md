@@ -40,7 +40,8 @@ Part of the pulsar-mobile agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
   password and has control; Settings → Paired devices lists / revokes. A control block set on a
   paired device is kept there: all its sessions start blocked, however they get in, until the user
   allows control in the connection list or in that list, or removes the pairing. A device that
-  unpairs itself stays in `left_blocked`, not trusted, so it cannot shed the block) and `device_creds.json` (client: the
+  unpairs itself stays in `left_blocked`, not trusted, so it cannot shed the block. Removing a
+  pairing there ends the device's live sessions, and refuses one still being let in) and `device_creds.json` (client: the
   host accepted our `pair_device`; Devices → ⋮ → Pair / Unpair).
   guess_limit.rs: limits on guessing the connect password of this phone as host (per source
   address, plus a total), counted before the check and refunded when it was right. Clients that

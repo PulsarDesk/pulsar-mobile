@@ -92,7 +92,7 @@ pub fn run() {
             trust::forget_peer,
             trust::device_creds,
             trust::list_paired_devices,
-            trust::revoke_paired_device,
+            host::revoke_paired_device,
             host::allow_paired_device,
             client::relay_health,
             client::local_ip,
