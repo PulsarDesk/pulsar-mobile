@@ -131,8 +131,8 @@ pub(crate) async fn verify(
     otp: &str,
     fixed: &str,
 ) -> (Credential, bool) {
-    // Nothing to guess: no password sent, or none set here.
-    if auth.is_empty() || (otp.is_empty() && fixed.is_empty()) {
+    // Nothing to guess: no password sent.
+    if auth.is_empty() {
         return (Credential::None, false);
     }
     let attempt = if fixed.is_empty() {
@@ -146,9 +146,8 @@ pub(crate) async fn verify(
     };
     let over = !fixed.is_empty() && attempt.is_none();
     let fixed = if over { "" } else { fixed };
-    if otp.is_empty() && fixed.is_empty() {
-        return (Credential::None, over);
-    }
+    // Also with nothing left to check: a client that was asked for a password without a reply to
+    // its offer takes that for the answer to an earlier message, and waits for ever.
     let cred = auth.verify(sess, otp, fixed).await;
     if let (Credential::Fixed, Some(a)) = (cred, &attempt) {
         limiter.lock().unwrap().refund(a);
