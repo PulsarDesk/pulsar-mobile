@@ -14,7 +14,7 @@
  *
  * Events listened:
  *   host-password        { password }
- *   session-request      { reqId, peer, hasPassword, name, id }
+ *   session-request      { reqId, peer, hasPassword, passwordUnchecked, name, id }
  *   pair-request         { reqId, sid, peer, name, id, fingerprint }
  *   session-request-closed { reqId }   (answered, timed out, or the client left)
  *   host-peer-connected  { sid, peer, viewOnly }
@@ -36,7 +36,7 @@ import { toast } from '../toast.js';
 import { getConfig } from '../store/config.js';
 import { otpSwitch } from '../otp-rule.js';
 import { withRelayAuth } from '../relay-auth.js';
-import { ApprovalQueue, requestFrom } from '../approval-queue.js';
+import { ApprovalQueue, requestFrom, passwordNote } from '../approval-queue.js';
 import { callFor, callAction, primaryAction, onCalls, callable } from '../call.js';
 
 // ── State ─────────────────────────────────────────────────────────────────────
@@ -365,8 +365,7 @@ function fillApprovalSheet(req) {
 	if (pwEl) {
 		pwEl.textContent = pair
 			? t('m.pair.fingerprint', { fp: req.fingerprint || '?' }) + ' · ' + t('m.pair.reqNote')
-			// A right password never gets here: the host lets that client in without asking.
-			: (req.hasPassword ? t('approve.pwBad') : t('approve.pwNone'));
+			: t(passwordNote(req));
 	}
 }
 

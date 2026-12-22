@@ -158,6 +158,7 @@ export default {
 	"approve.deviceId": "ID устройства",
 	"approve.pwOk": "Введён верный пароль",
 	"approve.pwBad": "Введён неверный пароль",
+	"approve.pwUnchecked": "Слишком много попыток: постоянный пароль не проверялся",
 	"approve.pwNone": "Можно разрешить без пароля или дождаться его",
 	"approve.deny": "Отклонить",
 	"approve.allow": "Разрешить",

@@ -158,6 +158,7 @@ export default {
 	"approve.deviceId": "Cihaz kimliği",
 	"approve.pwOk": "Doğru şifre girildi",
 	"approve.pwBad": "Yanlış şifre girildi",
+	"approve.pwUnchecked": "Çok fazla deneme: kalıcı şifre kontrol edilmedi",
 	"approve.pwNone": "Şifresiz onaylayabilir veya şifre bekleyebilirsin",
 	"approve.deny": "Reddet",
 	"approve.allow": "İzin Ver",

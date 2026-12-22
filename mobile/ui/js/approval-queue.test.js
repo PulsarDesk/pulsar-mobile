@@ -1,5 +1,10 @@
 import { afterAll, beforeAll, describe, expect, it, setSystemTime } from 'bun:test';
 import { ApprovalQueue, ARM_MS, ASK_MS, GAP_MS, cleanName, requestFrom } from './approval-queue.js';
+import en from './i18n/en.js';
+import kk from './i18n/kk.js';
+import ru from './i18n/ru.js';
+import tr from './i18n/tr.js';
+import zh from './i18n/zh.js';
 
 const req = (reqId, more = {}) => requestFrom('connect', { reqId, peer: `10.0.0.${reqId}:9000`, ...more });
 
@@ -148,11 +153,23 @@ describe('approval sheet', () => {
 		redraw();
 		expect(open()).toBe(true);
 		expect($('h-req-name').textContent).toBe('10.0.0.2:1');
+		expect($('h-req-pw-status').textContent).toBe(en['approve.pwBad']);
 		tap('h-req-allow');
 		expect(answers().length).toBe(1);
 		wait(ARM_MS);
 		tap('h-req-deny');
 		expect(answers()[1]).toEqual({ reqId: 12, allow: false });
+	});
+
+	it('does not call a password wrong that was not checked', () => {
+		wait(GAP_MS);
+		emit('session-request', { reqId: 15, peer: '10.0.0.5:1', hasPassword: true, passwordUnchecked: true });
+		expect($('h-req-pw-status').textContent).toBe(en['approve.pwUnchecked']);
+		for (const cat of [kk, ru, tr, zh]) {
+			expect(cat['approve.pwUnchecked']).toBeTruthy();
+			expect(cat['approve.pwUnchecked']).not.toBe(en['approve.pwUnchecked']);
+		}
+		emit('session-request-closed', { reqId: 15 });
 	});
 
 	it('stays open when another device disconnects', () => {

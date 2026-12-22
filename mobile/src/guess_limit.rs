@@ -121,7 +121,8 @@ impl GuessLimiter {
 }
 
 /// Check a client's attempt against the host's credentials (empty = not set), the connect
-/// password only within the budget of `source`. Over it the answer is as for a wrong one.
+/// password only within the budget of `source`. Over it the client is answered as for a wrong one;
+/// `true` = that happened, so `Credential::None` does not say that the password was wrong.
 pub(crate) async fn verify(
     limiter: &Mutex<GuessLimiter>,
     source: Source,
@@ -129,10 +130,10 @@ pub(crate) async fn verify(
     sess: &mut Session,
     otp: &str,
     fixed: &str,
-) -> Credential {
+) -> (Credential, bool) {
     // Nothing to guess: no password sent, or none set here.
     if auth.is_empty() || (otp.is_empty() && fixed.is_empty()) {
-        return Credential::None;
+        return (Credential::None, false);
     }
     let attempt = if fixed.is_empty() {
         None
@@ -143,15 +144,16 @@ pub(crate) async fn verify(
         }
         a
     };
-    let fixed = if attempt.is_some() { fixed } else { "" };
+    let over = !fixed.is_empty() && attempt.is_none();
+    let fixed = if over { "" } else { fixed };
     if otp.is_empty() && fixed.is_empty() {
-        return Credential::None;
+        return (Credential::None, over);
     }
     let cred = auth.verify(sess, otp, fixed).await;
     if let (Credential::Fixed, Some(a)) = (cred, &attempt) {
         limiter.lock().unwrap().refund(a);
     }
-    cred
+    (cred, over)
 }
 
 #[cfg(test)]
@@ -238,8 +240,18 @@ mod tests {
         assert!(l.begin(a, later).is_none());
     }
 
-    /// One session over loopback: the host checks `typed` for `source`.
     async fn attempt(host: &Arc<Node>, limiter: &Mutex<GuessLimiter>, source: Source, typed: &str) -> Credential {
+        attempt_with(host, limiter, source, typed, "uk66-379t").await.0
+    }
+
+    /// One session over loopback: the host checks `typed` for `source`.
+    async fn attempt_with(
+        host: &Arc<Node>,
+        limiter: &Mutex<GuessLimiter>,
+        source: Source,
+        typed: &str,
+        otp: &str,
+    ) -> (Credential, bool) {
         let any = "127.0.0.1:0".parse().unwrap();
         // The relay address is never contacted: neither end registers.
         let client = Node::bind(any, any, NetworkMode::P2pOnly).await.unwrap();
@@ -247,17 +259,32 @@ mod tests {
         let mut h = host.next_incoming().await.unwrap();
         let check = async {
             let auth = recv_auth(&mut h).await.unwrap();
-            let cred = verify(limiter, source, auth, &mut h, "uk66-379t", "sezam").await;
-            if cred == Credential::None {
+            let checked = verify(limiter, source, auth, &mut h, otp, "sezam").await;
+            if checked.0 == Credential::None {
                 need_password(&mut h).await.unwrap();
             } else {
                 accept(&mut h).await.unwrap();
             }
-            cred
+            checked
         };
-        let (cred, outcome) = tokio::join!(check, authenticate(&mut c, typed));
-        assert_eq!(outcome.unwrap() == AuthOutcome::Accepted, cred != Credential::None);
-        cred
+        let (checked, outcome) = tokio::join!(check, authenticate(&mut c, typed));
+        assert_eq!(outcome.unwrap() == AuthOutcome::Accepted, checked.0 != Credential::None);
+        checked
+    }
+
+    #[tokio::test]
+    async fn an_unchecked_password_is_not_called_wrong() {
+        let any = "127.0.0.1:0".parse().unwrap();
+        let host = Node::bind(any, any, NetworkMode::P2pOnly).await.unwrap();
+        for otp in ["uk66-379t", ""] {
+            let l = Mutex::new(GuessLimiter::default());
+            let a = net("192.0.2.1");
+            for _ in 0..SOURCE_MAX {
+                assert_eq!(attempt_with(&host, &l, a, "yanlis", otp).await, (Credential::None, false));
+            }
+            assert_eq!(attempt_with(&host, &l, a, "sezam", otp).await, (Credential::None, true));
+            assert_eq!(attempt_with(&host, &l, a, "", otp).await, (Credential::None, false), "none was sent");
+        }
     }
 
     #[tokio::test]

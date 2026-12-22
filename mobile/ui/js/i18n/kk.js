@@ -158,6 +158,7 @@ export default {
 	"approve.deviceId": "Құрылғы ID",
 	"approve.pwOk": "Дұрыс құпиясөз енгізілді",
 	"approve.pwBad": "Қате құпиясөз енгізілді",
+	"approve.pwUnchecked": "Тым көп әрекет: тұрақты құпиясөз тексерілмеді",
 	"approve.pwNone": "Құпиясөзсіз растай аласыз немесе оны күтіңіз",
 	"approve.deny": "Бас тарту",
 	"approve.allow": "Рұқсат",

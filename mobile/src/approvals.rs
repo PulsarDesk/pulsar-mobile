@@ -70,24 +70,37 @@ pub(crate) enum Proof {
     OneTime { fresh: String },
 }
 
+/// Why an attempt proved nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoProof {
+    /// Wrong, or no password at all.
+    Wrong,
+    /// Over the guess limit: the connect password was not looked at, so it may be right.
+    NotChecked,
+}
+
 impl Passwords<'_> {
     fn any(&self) -> bool {
         !self.fixed.is_empty() || !self.otp.lock().unwrap().is_empty()
     }
 
-    pub(crate) async fn check(&self, sess: &mut Session, attempt: AuthAttempt) -> Option<Proof> {
+    pub(crate) async fn check(&self, sess: &mut Session, attempt: AuthAttempt) -> Result<Proof, NoProof> {
         let otp = self.otp.lock().unwrap().clone();
-        match guess_limit::verify(self.limiter, self.source, attempt, sess, &otp, self.fixed).await {
-            Credential::Fixed => Some(Proof::Fixed),
+        let (cred, over_limit) =
+            guess_limit::verify(self.limiter, self.source, attempt, sess, &otp, self.fixed).await;
+        let none = if over_limit { NoProof::NotChecked } else { NoProof::Wrong };
+        match cred {
+            Credential::Fixed => Ok(Proof::Fixed),
             // Single use: only if it is still the live one.
             Credential::OneTime => {
                 let mut live = self.otp.lock().unwrap();
-                (!otp.is_empty() && *live == otp).then(|| {
-                    *live = gen_password();
-                    Proof::OneTime { fresh: live.clone() }
-                })
+                if otp.is_empty() || *live != otp {
+                    return Err(none);
+                }
+                *live = gen_password();
+                Ok(Proof::OneTime { fresh: live.clone() })
             }
-            Credential::None => None,
+            Credential::None => Err(none),
         }
     }
 }
@@ -131,7 +144,7 @@ pub(crate) async fn race(
             // The client asks whether we are still deciding.
             ClientAuth::Attempt(a) if a.is_empty() => {}
             ClientAuth::Attempt(a) => {
-                if let Some(proof) = passwords.check(sess, a).await {
+                if let Ok(proof) = passwords.check(sess, a).await {
                     return Verdict::Proved(proof);
                 }
                 wrong += 1;

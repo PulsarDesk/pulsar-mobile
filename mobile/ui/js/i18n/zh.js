@@ -158,6 +158,7 @@ export default {
 	"approve.deviceId": "设备 ID",
 	"approve.pwOk": "密码正确",
 	"approve.pwBad": "密码错误",
+	"approve.pwUnchecked": "尝试次数过多，未核对固定密码",
 	"approve.pwNone": "你可以直接允许连接，或等待对方输入密码",
 	"approve.deny": "拒绝",
 	"approve.allow": "允许",

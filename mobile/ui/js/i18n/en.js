@@ -158,6 +158,7 @@ export default {
 	"approve.deviceId": "Device ID",
 	"approve.pwOk": "Correct password entered",
 	"approve.pwBad": "Wrong password entered",
+	"approve.pwUnchecked": "Too many attempts: the permanent password was not checked",
 	"approve.pwNone": "You can approve without a password, or wait for one",
 	"approve.deny": "Deny",
 	"approve.allow": "Allow",

@@ -29,10 +29,18 @@ export function requestFrom(kind, payload) {
 		sid:         payload.sid ?? null,
 		peer:        payload.peer || '?',
 		hasPassword: !!payload.hasPassword,
+		passwordUnchecked: !!payload.passwordUnchecked,
 		name:        cleanName(payload.name),
 		id:          payload.id || null,
 		fingerprint: payload.fingerprint || '',
 	};
+}
+
+/** Text key: what the sheet says about the password of a connect request. A right one never gets
+ *  here: the host lets that client in without asking. */
+export function passwordNote(req) {
+	if (req.passwordUnchecked) return 'approve.pwUnchecked';
+	return req.hasPassword ? 'approve.pwBad' : 'approve.pwNone';
 }
 
 export class ApprovalQueue {

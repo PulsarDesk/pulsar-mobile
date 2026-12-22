@@ -29,7 +29,7 @@
 //! | Event | Payload |
 //! |---|---|
 //! | `host-password` | `{password:String}` |
-//! | `session-request` | `{reqId:u32, peer:String, hasPassword:bool, name:String?, id:String?}` |
+//! | `session-request` | `{reqId:u32, peer:String, hasPassword:bool, passwordUnchecked:bool, name:String?, id:String?}` |
 //! | `session-request-closed` | `{reqId:u32}`: a connect or pairing request is over |
 //! | `host-peer-connected` | `{sid:u32, peer:String}` |
 //! | `host-peer-disconnected` | `{sid:u32}` |
@@ -50,7 +50,7 @@ use pulsar_core::service::{
     accept, gen_password, media, need_password, recv_auth, reject, serve_with, AuthAttempt, DataHandlers,
     DataMsg, DisplayInfo, InputEvent, StreamCaps,
 };
-use crate::approvals::{self, Passwords, Proof, Verdict};
+use crate::approvals::{self, NoProof, Passwords, Proof, Verdict};
 use crate::client::parse_mode;
 use crate::config::load_config;
 use crate::guess_limit::{self, Source};
@@ -399,6 +399,8 @@ struct SessionRequestPayload {
     req_id: u32,
     peer: String,
     has_password: bool,
+    /// Over the guess limit: the password sent was not checked, so do not call it wrong.
+    password_unchecked: bool,
     /// The connecting device's beacon name, shown only when its VERIFIED session pubkey
     /// matches a LAN beacon we've heard (so it's trustworthy for THIS peer). None otherwise.
     name: Option<String>,
@@ -516,13 +518,13 @@ async fn approval_race<R: Runtime>(
     // PAKE for new clients (the password never travels), plaintext compare for old ones.
     let first = match first {
         Some(a) => passwords.check(sess, a).await,
-        None => None,
+        None => Err(NoProof::Wrong),
     };
     let verdict = match first {
-        Some(proof) => Verdict::Proved(proof),
+        Ok(proof) => Verdict::Proved(proof),
         // Slow path: tell the client a password is required, show the approval sheet, then race
         // the UI vs. a password vs. auto-deny.
-        None => {
+        Err(why) => {
             let _ = need_password(sess).await;
             let req_id = NEXT_REQ.fetch_add(1, Ordering::Relaxed);
             let shown = approvals::ASKED.lock().unwrap().begin(req_id, source, std::time::Instant::now());
@@ -533,6 +535,7 @@ async fn approval_race<R: Runtime>(
                     req_id,
                     peer: peer.to_string(),
                     has_password: has_pw,
+                    password_unchecked: why == NoProof::NotChecked,
                     name,
                     id,
                 };
