@@ -181,14 +181,9 @@ fn sending<R: Runtime>(app: &AppHandle<R>) -> Sending {
 
 /// Store the list. The rights to read any other document are given back.
 fn keep_sending<R: Runtime>(app: &AppHandle<R>, list: &Sending) {
-    let file = sending_file(app);
-    let stored = file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
-        let new = file.with_extension("new");
-        std::fs::write(&new, serde_json::to_vec(list)?)?;
-        std::fs::rename(&new, &file)
-    });
-    if let Err(e) = stored {
-        log::warn!("copies: the list of what is sent was not stored: {e}");
+    // (Flushed: an empty list after a power loss would give all rights back at the next start.)
+    if let Ok(json) = serde_json::to_string(list) {
+        crate::trust::atomic_write_json(&sending_file(app), &json);
     }
     let at: Vec<_> = list.values().flatten().cloned().collect();
     docs::reach(app, &at, true);

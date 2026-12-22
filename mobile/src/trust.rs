@@ -51,7 +51,7 @@ fn now_ms() -> u64 {
 /// can't leave a truncated file that silently resets every pin / pairing. Flushed to the disk
 /// before the rename: a power loss could otherwise leave the new name on an empty file.
 /// `false` = not written (logged), the old file is still there.
-fn atomic_write_json(path: &Path, json: &str) -> bool {
+pub(crate) fn atomic_write_json(path: &Path, json: &str) -> bool {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
