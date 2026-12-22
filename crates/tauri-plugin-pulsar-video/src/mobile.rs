@@ -353,16 +353,49 @@ impl<R: Runtime> PulsarVideo<R> {
       .map_err(Into::into)
   }
 
-  /// Copy a received file (`path`, private app storage) into the public Downloads/Pulsar
-  /// Received folder and post the "file received" notification (Open / Share). Rust-only.
-  pub fn publish_download(&self, path: &str, name: &str) -> crate::Result<PublishedFile> {
+  /// The folders received files may go to, best first; which one takes them is for the caller to
+  /// try. Asks for the storage permission where it is needed (before Android 11). Rust-only.
+  pub fn received_dirs(&self) -> crate::Result<ReceivedDirs> {
+    self.0.run_mobile_plugin("receivedDirs", ()).map_err(Into::into)
+  }
+
+  /// A received file or folder is complete: tells how to open it, copies a file to the public
+  /// Downloads where it could not be written there, and posts the notification. Rust-only.
+  pub fn finish_received(&self, path: &str) -> crate::Result<PublishedFile> {
     self
       .0
-      .run_mobile_plugin("publishDownload", PublishArgs { path, name })
+      .run_mobile_plugin("finishReceived", PathArgs { path })
       .map_err(Into::into)
   }
 
-  /// Open a received file (`content://` URI from `publish_download`) in another app.
+  /// The system's document picker; empty when dismissed. Blocks until then. Rust-only.
+  pub fn pick_docs(&self, folder: bool) -> crate::Result<Vec<Doc>> {
+    let r: Docs = self.0.run_mobile_plugin("pickDocs", PickArgs { folder })?;
+    Ok(r.docs)
+  }
+
+  /// The entries of a picked folder, or of one below it. Rust-only.
+  pub fn list_docs(&self, uri: &str) -> crate::Result<Vec<Doc>> {
+    let r: Docs = self.0.run_mobile_plugin("listDocs", UriArgs { uri, mime: "" })?;
+    Ok(r.docs)
+  }
+
+  /// Open a picked file for reading: a descriptor that belongs to the caller. Rust-only.
+  pub fn open_doc(&self, uri: &str) -> crate::Result<i32> {
+    let r: DocFd = self.0.run_mobile_plugin("openDoc", UriArgs { uri, mime: "" })?;
+    Ok(r.fd)
+  }
+
+  /// Keep CPU and Wi-Fi on for a running copy, for three minutes from now. Rust-only.
+  pub fn copy_awake(&self, on: bool) -> crate::Result<()> {
+    self
+      .0
+      .run_mobile_plugin::<AttachResponse>("copyAwake", AwakeArgs { on })
+      .map(|_| ())
+      .map_err(Into::into)
+  }
+
+  /// Open a received file (`content://` URI from `finish_received`) in another app.
   pub fn open_download(&self, uri: &str, mime: &str) -> crate::Result<AttachResponse> {
     self
       .0
@@ -763,9 +796,18 @@ struct NotifyArgs<'a> {
 }
 
 #[derive(Serialize)]
-struct PublishArgs<'a> {
+struct PathArgs<'a> {
   path: &'a str,
-  name: &'a str,
+}
+
+#[derive(Serialize)]
+struct PickArgs {
+  folder: bool,
+}
+
+#[derive(Serialize)]
+struct AwakeArgs {
+  on: bool,
 }
 
 #[derive(Serialize)]

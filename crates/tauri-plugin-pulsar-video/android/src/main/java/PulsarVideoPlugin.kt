@@ -93,6 +93,8 @@ private const val MAX_AVATAR_BYTES = 14000
 // W6-host-notify: notification id for the incoming-connection-request heads-up.
 // Distinct from the HostService foreground notification (id 2).
 private const val REQUEST_NOTIF_ID = 7
+/** How long a running copy keeps CPU and Wi-Fi on without being asked again. */
+private const val COPY_AWAKE_MS = 180_000L
 // 2.21: "screen sharing stopped" notice (the projection ended outside Pulsar).
 private const val PROJ_STOPPED_NOTIF_ID = 8
 
@@ -159,14 +161,23 @@ class ClipWriteArgs {
     var text: String = ""
 }
 
-/** Received file: private path written by Rust + the peer's (sanitized) file name. */
+/** A received file or folder, as Rust saved it. */
 @InvokeArg
-class PublishArgs {
+class PathArgs {
     var path: String = ""
-    var name: String = ""
 }
 
-/** Received file: a content:// URI from publishDownload + its MIME type ("" = look it up). */
+@InvokeArg
+class PickArgs {
+    var folder: Boolean = false
+}
+
+@InvokeArg
+class AwakeArgs {
+    var on: Boolean = false
+}
+
+/** Received file: a content:// URI from finishReceived + its MIME type ("" = look it up). */
 @InvokeArg
 class UriArgs {
     var uri: String = ""
@@ -1693,30 +1704,138 @@ class PulsarVideoPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
+    /** The folders received files may go to; Rust uses the first it can write to. */
+    @Command
+    fun receivedDirs(invoke: Invoke) {
+        ReceivedFiles.askForPublicDir(activity)
+        val dirs = JSArray()
+        dirs.put(ReceivedFiles.publicDir().path)
+        ReceivedFiles.ownDir(activity)?.let { dirs.put(it.path) }
+        val r = JSObject(); r.put("dirs", dirs); invoke.resolve(r)
+    }
+
     /**
-     * A file received from a peer (private app storage, written by Rust): copy it into the
-     * public Downloads/Pulsar Received folder (see [ReceivedFiles]) and post the "file
-     * received" notification with Open / Share. Runs on its own thread (files can be large).
+     * A file or folder from a peer is complete: where it is for the user, and the "received"
+     * notification with Open / Share (see [ReceivedFiles]). On its own thread: it may copy.
      */
     @Command
-    fun publishDownload(invoke: Invoke) {
-        val a = invoke.parseArgs(PublishArgs::class.java)
+    fun finishReceived(invoke: Invoke) {
+        val a = invoke.parseArgs(PathArgs::class.java)
         Thread {
             val r = JSObject()
             try {
-                val res = ReceivedFiles.publish(activity, File(a.path), a.name)
-                ReceivedFiles.notifyReceived(activity, res, a.name)
+                val src = File(a.path)
+                val res = ReceivedFiles.finish(activity, src)
+                ReceivedFiles.notifyReceived(activity, res, src.name)
                 r.put("ok", true); r.put("uri", res.uri.toString())
-                r.put("location", res.location); r.put("mime", res.mime)
+                r.put("location", res.location); r.put("mime", res.mime); r.put("copied", res.copied)
             } catch (e: Exception) {
-                Log.w(TAG, "publishDownload failed: ${e.message}")
+                Log.w(TAG, "finishReceived failed: ${e.message}")
                 r.put("ok", false); r.put("error", e.message ?: e.toString())
             }
             invoke.resolve(r)
         }.start()
     }
 
-    /** Open a received file (content:// URI from publishDownload) in another app. */
+    // ---------------- files to send ----------------
+
+    /** The system's picker: several files, or one folder. Resolves with nothing when dismissed. */
+    @Command
+    fun pickDocs(invoke: Invoke) {
+        val folder = invoke.parseArgs(PickArgs::class.java).folder
+        activity.runOnUiThread {
+            try {
+                startActivityForResult(invoke, PickedDocs.pickIntent(folder), if (folder) "onFolderPicked" else "onFilesPicked")
+            } catch (e: android.content.ActivityNotFoundException) {
+                invoke.reject("no_app") // Android TV has no picker
+            }
+        }
+    }
+
+    @ActivityCallback
+    fun onFilesPicked(invoke: Invoke, result: ActivityResult) = resolvePicked(invoke, result, false)
+
+    @ActivityCallback
+    fun onFolderPicked(invoke: Invoke, result: ActivityResult) = resolvePicked(invoke, result, true)
+
+    private fun resolvePicked(invoke: Invoke, result: ActivityResult, folder: Boolean) {
+        val data = result.data?.takeIf { result.resultCode == Activity.RESULT_OK }
+        docsThread(invoke) { it.put("docs", if (data == null) JSArray() else PickedDocs.picked(activity, data, folder)) }
+    }
+
+    @Command
+    fun listDocs(invoke: Invoke) {
+        val uri = Uri.parse(invoke.parseArgs(UriArgs::class.java).uri)
+        docsThread(invoke) { it.put("docs", PickedDocs.list(activity, uri)) }
+    }
+
+    @Command
+    fun openDoc(invoke: Invoke) {
+        val uri = Uri.parse(invoke.parseArgs(UriArgs::class.java).uri)
+        docsThread(invoke) { it.put("fd", PickedDocs.open(activity, uri)) }
+    }
+
+    /** Document providers may be slow (cloud storage): never on the UI thread. */
+    private fun docsThread(invoke: Invoke, work: (JSObject) -> Unit) {
+        Thread {
+            val r = JSObject()
+            try {
+                work(r)
+                invoke.resolve(r)
+            } catch (e: Exception) {
+                invoke.reject(e.message ?: e.toString())
+            }
+        }.start()
+    }
+
+    // ---------------- keep a running copy going with the screen off ----------------
+
+    // CPU and Wi-Fi stay on while files move. Rust asks again about once a minute as long as
+    // bytes arrive, so the locks run out by themselves when a copy stalls or the app hangs: a
+    // forgotten session cannot drain the battery overnight.
+    private var copyWifi: WifiManager.WifiLock? = null
+    private var copyCpu: PowerManager.WakeLock? = null
+    private val copyHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val copySleep = Runnable { releaseCopyLocks() }
+
+    @Command
+    fun copyAwake(invoke: Invoke) {
+        val on = invoke.parseArgs(AwakeArgs::class.java).on
+        activity.runOnUiThread {
+            copyHandler.removeCallbacks(copySleep)
+            if (on) {
+                acquireCopyLocks()
+                copyHandler.postDelayed(copySleep, COPY_AWAKE_MS)
+            } else {
+                releaseCopyLocks()
+            }
+            val r = JSObject(); r.put("ok", true); invoke.resolve(r)
+        }
+    }
+
+    private fun acquireCopyLocks() {
+        try {
+            val pm = activity.getSystemService(Context.POWER_SERVICE) as PowerManager
+            val cpu = copyCpu ?: pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "pulsar:copy")
+                .apply { setReferenceCounted(false) }.also { copyCpu = it }
+            cpu.acquire(COPY_AWAKE_MS)
+            if (copyWifi == null) {
+                val wm = activity.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                // Not LOW_LATENCY: that one only counts with the screen on.
+                @Suppress("DEPRECATION")
+                copyWifi = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "pulsar:copy")
+                    .apply { setReferenceCounted(false); acquire() }
+            }
+        } catch (e: Exception) { Log.w(TAG, "copy locks failed: ${e.message}") }
+    }
+
+    private fun releaseCopyLocks() {
+        try { copyWifi?.let { if (it.isHeld) it.release() } } catch (_: Exception) {}
+        try { copyCpu?.let { if (it.isHeld) it.release() } } catch (_: Exception) {}
+        copyWifi = null
+    }
+
+    /** Open a received file (content:// URI from finishReceived) in another app. */
     @Command
     fun openDownload(invoke: Invoke) {
         val a = invoke.parseArgs(UriArgs::class.java)

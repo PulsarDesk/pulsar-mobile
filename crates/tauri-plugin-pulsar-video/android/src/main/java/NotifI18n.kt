@@ -100,6 +100,11 @@ object NotifI18n {
                 "zh" -> "已收到文件"
                 "kk" -> "Файл алынды"; else -> "File received"
             }
+            "folderRecvTitle" -> when (l) {
+                "tr" -> "Klasör alındı"; "ru" -> "Папка получена"
+                "zh" -> "已收到文件夹"
+                "kk" -> "Қалта алынды"; else -> "Folder received"
+            }
             "fileOpen" -> when (l) {
                 "tr" -> "Aç"; "ru" -> "Открыть"
                 "zh" -> "打开"

@@ -146,8 +146,14 @@ impl<R: Runtime> PulsarVideo<R> {
   pub fn write_clipboard(&self, _text: &str) -> crate::Result<AttachResponse> {
     Self::noop("no native clipboard on desktop")
   }
-  pub fn publish_download(&self, _path: &str, _name: &str) -> crate::Result<PublishedFile> {
+  pub fn received_dirs(&self) -> crate::Result<ReceivedDirs> {
+    Ok(ReceivedDirs::default())
+  }
+  pub fn finish_received(&self, _path: &str) -> crate::Result<PublishedFile> {
     Ok(PublishedFile { error: "no public Downloads on desktop".into(), ..Default::default() })
+  }
+  pub fn copy_awake(&self, _on: bool) -> crate::Result<()> {
+    Ok(())
   }
   pub fn open_download(&self, _uri: &str, _mime: &str) -> crate::Result<AttachResponse> {
     Self::noop("no file opener on desktop")

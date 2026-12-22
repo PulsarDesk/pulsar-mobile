@@ -2,6 +2,7 @@ package dev.pulsar.video
 
 import android.Manifest
 import android.app.Activity
+import android.app.DownloadManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -14,6 +15,7 @@ import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.util.Log
 import android.webkit.MimeTypeMap
@@ -26,26 +28,28 @@ import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Files received from a peer (a host's file browser download, `DataMsg::File*`). Rust
- * reassembles them into private app storage, which no file manager or other app can reach;
- * [publish] copies the result into the public Downloads/Pulsar Received folder and posts a
- * "file received" notification with Open / Share actions.
+ * Files and folders received from a peer (pulsar-core's transfer engine writes them).
  *
- * Android 10+ (API 29): MediaStore.Downloads with RELATIVE_PATH, no permission needed.
- * Before that: the public Downloads dir when WRITE_EXTERNAL_STORAGE (maxSdkVersion 28 in the
- * manifest) is granted, else the app's external files dir (reachable with a file manager on
- * those versions); the permission is requested for the next file. Those files are exposed to
- * other apps through the plugin's FileProvider (res/xml/pulsar_updates.xml).
+ * They go straight into the public Downloads/Pulsar Received folder when plain file access works
+ * there: always on Android 11+ (an app may create files in Download by path), before that with
+ * WRITE_EXTERNAL_STORAGE (and requestLegacyExternalStorage on Android 10). So a large copy needs
+ * its space once. Rust tries the folder out (`copies.rs`); where it cannot write, it uses the
+ * app's external files dir, and [finish] copies a single file from there to Downloads through
+ * MediaStore on Android 10+.
+ *
+ * Other apps read them through the plugin's FileProvider (res/xml/pulsar_updates.xml).
  */
 object ReceivedFiles {
     private const val TAG = "PulsarFiles"
     private const val SUBDIR = "Pulsar Received"
     private const val CHANNEL = "pulsar-files"
+    private const val STORAGE_DOCS = "com.android.externalstorage.documents"
     private const val WRITE_PERM_CODE = 0x5746 // 'WF'
     /** Notification ids for received files: 100, 101, ... (distinct from 2, 7 and 8). */
     private val nextNotifId = AtomicInteger(100)
 
-    class Result(val uri: Uri, val location: String, val mime: String)
+    /** [copied]: the file was copied to Downloads, the one it came from can go. */
+    class Result(val uri: Uri, val location: String, val mime: String, val copied: Boolean = false)
 
     fun mimeOf(name: String): String {
         val ext = name.substringAfterLast('.', "").lowercase()
@@ -53,14 +57,48 @@ object ReceivedFiles {
         return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
     }
 
-    /** Copy [src] into Downloads/Pulsar Received as [name]. Blocking (runs off the UI thread). */
-    fun publish(activity: Activity, src: File, name: String): Result {
-        val mime = mimeOf(name)
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            publishMediaStore(activity, src, name, mime)
-        } else {
-            publishLegacy(activity, src, name, mime)
+    /** Where received files go: the public folder, and the app's own for when that is closed. */
+    @Suppress("DEPRECATION")
+    fun publicDir(): File =
+        File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), SUBDIR)
+
+    fun ownDir(ctx: Context): File? =
+        ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)?.let { File(it, SUBDIR) }
+
+    /** Before Android 11 the public folder needs a permission: ask, it counts from the next copy on. */
+    fun askForPublicDir(activity: Activity) {
+        if (Build.VERSION.SDK_INT > Build.VERSION_CODES.Q) return
+        val perm = Manifest.permission.WRITE_EXTERNAL_STORAGE
+        if (ContextCompat.checkSelfPermission(activity, perm) == PackageManager.PERMISSION_GRANTED) return
+        activity.runOnUiThread {
+            try { ActivityCompat.requestPermissions(activity, arrayOf(perm), WRITE_PERM_CODE) } catch (_: Exception) {}
         }
+    }
+
+    /** A received file or folder is complete: how to show, open and share it. Blocking. */
+    fun finish(ctx: Context, src: File): Result {
+        val public = src.path.startsWith(publicDir().path + "/")
+        val shown = if (public) {
+            Environment.DIRECTORY_DOWNLOADS + "/" + SUBDIR + "/" + src.name
+        } else {
+            src.path
+        }
+        if (src.isDirectory) {
+            @Suppress("DEPRECATION")
+            val root = Environment.getExternalStorageDirectory().path + "/"
+            val uri = if (src.path.startsWith(root)) {
+                DocumentsContract.buildDocumentUri(STORAGE_DOCS, "primary:" + src.path.removePrefix(root))
+            } else {
+                Uri.EMPTY
+            }
+            return Result(uri, shown, DocumentsContract.Document.MIME_TYPE_DIR)
+        }
+        val mime = mimeOf(src.name)
+        if (!public && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            return publishMediaStore(ctx, src, src.name, mime)
+        }
+        try { MediaScannerConnection.scanFile(ctx, arrayOf(src.path), arrayOf(mime), null) } catch (_: Exception) {}
+        return Result(FileProvider.getUriForFile(ctx, ctx.packageName + ".updates", src), shown, mime)
     }
 
     @RequiresApi(Build.VERSION_CODES.Q)
@@ -91,45 +129,17 @@ object ReceivedFiles {
                 if (c.moveToFirst()) c.getString(0)?.let { finalName = it }
             }
         } catch (_: Exception) {}
-        return Result(uri, Environment.DIRECTORY_DOWNLOADS + "/" + SUBDIR + "/" + finalName, mime)
+        return Result(uri, Environment.DIRECTORY_DOWNLOADS + "/" + SUBDIR + "/" + finalName, mime, true)
     }
 
-    private fun publishLegacy(activity: Activity, src: File, name: String, mime: String): Result {
-        val granted = ContextCompat.checkSelfPermission(activity, Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
-            PackageManager.PERMISSION_GRANTED
-        @Suppress("DEPRECATION")
-        val base = if (granted) {
-            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-        } else {
-            // Ask once for the next file; this one goes to the app's external files dir.
-            activity.runOnUiThread {
-                try {
-                    ActivityCompat.requestPermissions(
-                        activity, arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), WRITE_PERM_CODE
-                    )
-                } catch (_: Exception) {}
-            }
-            activity.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
-                ?: throw IllegalStateException("no external storage")
-        }
-        val dir = File(base, SUBDIR)
-        if (!dir.isDirectory && !dir.mkdirs()) throw IllegalStateException("cannot create $dir")
-        val stem = name.substringBeforeLast('.', name)
-        val ext = if (name.contains('.')) "." + name.substringAfterLast('.') else ""
-        var dst = File(dir, name)
-        var n = 1
-        while (dst.exists() && n < 10_000) { dst = File(dir, "$stem ($n)$ext"); n++ }
-        src.inputStream().use { input -> dst.outputStream().use { input.copyTo(it, 1 shl 16) } }
-        try { MediaScannerConnection.scanFile(activity, arrayOf(dst.absolutePath), arrayOf(mime), null) } catch (_: Exception) {}
-        val uri = FileProvider.getUriForFile(activity, activity.packageName + ".updates", dst)
-        val location = if (granted) Environment.DIRECTORY_DOWNLOADS + "/" + SUBDIR + "/" + dst.name else dst.absolutePath
-        return Result(uri, location, mime)
-    }
+    private fun isFolder(mime: String) = mime == DocumentsContract.Document.MIME_TYPE_DIR
 
     private fun viewIntent(uri: Uri, mime: String): Intent =
         Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, mime)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            // A folder's URI belongs to the system's file app: there is nothing we could grant.
+            if (!isFolder(mime)) addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
 
     private fun shareIntent(uri: Uri, mime: String): Intent {
@@ -145,6 +155,17 @@ object ReceivedFiles {
 
     /** Open [uri] in another app. Throws ActivityNotFoundException when none handles it. */
     fun open(ctx: Context, uri: Uri, mime: String) {
+        if (isFolder(mime)) {
+            try {
+                ctx.startActivity(viewIntent(uri, mime))
+            } catch (_: Exception) {
+                // No file app takes a folder: the Downloads list is the closest.
+                ctx.startActivity(
+                    Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            }
+            return
+        }
         ctx.startActivity(viewIntent(uri, mime.ifEmpty { ctx.contentResolver.getType(uri) ?: "*/*" }))
     }
 
@@ -167,13 +188,13 @@ object ReceivedFiles {
             val sharePi = PendingIntent.getActivity(ctx, id * 2 + 1, shareIntent(r.uri, r.mime), flags)
             val n = NotificationCompat.Builder(ctx, CHANNEL)
                 .setSmallIcon(ctx.applicationInfo.icon)
-                .setContentTitle(NotifI18n.t(ctx, "fileRecvTitle"))
+                .setContentTitle(NotifI18n.t(ctx, if (isFolder(r.mime)) "folderRecvTitle" else "fileRecvTitle"))
                 .setContentText(name)
                 .setSubText(r.location.substringBeforeLast('/'))
                 .setAutoCancel(true)
                 .setContentIntent(openPi)
                 .addAction(0, NotifI18n.t(ctx, "fileOpen"), openPi)
-                .addAction(0, NotifI18n.t(ctx, "fileShare"), sharePi)
+                .apply { if (!isFolder(r.mime)) addAction(0, NotifI18n.t(ctx, "fileShare"), sharePi) }
                 .build()
             nm.notify(id, n)
         } catch (e: Exception) {

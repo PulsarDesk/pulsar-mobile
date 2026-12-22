@@ -45,13 +45,14 @@
          dialog, not a manifest permission. -->
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
     <!-- Received files (ReceivedFiles.kt) go to the public Downloads/Pulsar Received folder.
-         Android 10+ writes through MediaStore with no permission; before that the public
-         Downloads dir needs this runtime permission (asked on the first received file). -->
+         Android 11+ lets an app create files there with no permission; before that it needs
+         this runtime permission (asked on the first received file), and Android 10 the legacy
+         flag below as well (later versions ignore it). -->
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
-        android:maxSdkVersion="28" />
+        android:maxSdkVersion="29" />
 
-    <application>
+    <application android:requestLegacyExternalStorage="true">
         <!-- Picture-in-picture for a client stream (PulsarVideoPlugin "picture-in-picture").
              The app's MainActivity lives in the GITIGNORED gen/android manifest, which
              `tauri android init` regenerates, so the PiP attributes are merged in from here:

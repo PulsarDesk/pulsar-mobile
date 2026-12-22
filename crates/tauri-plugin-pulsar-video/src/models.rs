@@ -155,11 +155,43 @@ pub struct ClipPoll {
   pub fresh: bool,
 }
 
-/// A received file published to the public Downloads/Pulsar Received folder
-/// (`publishDownload`). `uri` is a `content://` URI other apps can open (MediaStore, or the
-/// plugin's FileProvider before Android 10), `location` a readable path
-/// ("Download/Pulsar Received/photo.png"), `mime` the guessed type. `ok: false` means
-/// `error` says why and the caller keeps the private copy.
+/// A document from the system's picker or from a picked folder. Everything in it comes from the
+/// provider app: `name` is not a safe file name, `size` (-1 = unknown) may be wrong.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Doc {
+  pub uri: String,
+  pub name: String,
+  pub dir: bool,
+  pub size: i64,
+  /// Milliseconds since 1970, 0 = unknown.
+  pub modified: i64,
+}
+
+#[cfg_attr(desktop, allow(dead_code))]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct Docs {
+  pub docs: Vec<Doc>,
+}
+
+#[cfg_attr(desktop, allow(dead_code))]
+#[derive(Debug, Deserialize)]
+pub(crate) struct DocFd {
+  pub fd: i32,
+}
+
+/// `receivedDirs`: the public Downloads/Pulsar Received folder, then the app's own.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ReceivedDirs {
+  pub dirs: Vec<String>,
+}
+
+/// A received file or folder (`finishReceived`). `uri` is a `content://` URI other apps can open
+/// (the plugin's FileProvider, MediaStore, or the system's file app for a folder), `location` a
+/// readable path ("Download/Pulsar Received/photo.png"), `mime` the guessed type. `ok: false`:
+/// `error` says why; the copy stays where it was saved.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PublishedFile {
@@ -167,6 +199,8 @@ pub struct PublishedFile {
   pub uri: String,
   pub location: String,
   pub mime: String,
+  /// It was copied there: the file it was copied from is not needed any more.
+  pub copied: bool,
   pub error: String,
 }
 
