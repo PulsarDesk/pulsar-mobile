@@ -465,10 +465,18 @@ pub async fn copy_pick<R: Runtime>(app: AppHandle<R>, slot: u8, folder: bool) ->
     picked.await.map_err(|e| e.to_string())?
 }
 
-/// Send what was picked to the computer `peer`. The session may have been replaced while the picker
-/// was open, by one with the same computer or another. Blocking.
+/// The session `key`, if it is still one with the computer `peer`: it may have been replaced while
+/// the user or the system was busy, by one with the same computer or another.
+fn still<R: Runtime>(app: &AppHandle<R>, key: Key, peer: &str) -> Result<Transfers, String> {
+    match transfers(app, key)? {
+        (files, p) if p == peer => Ok(files),
+        _ => Err("no active session".into()),
+    }
+}
+
+/// Send what was picked to the computer `peer`. Blocking.
 fn send<R: Runtime>(app: &AppHandle<R>, key: Key, peer: &str, picked: Vec<docs::Key>) -> Result<String, String> {
-    let (files, _) = transfers(app, key).ok().filter(|(_, p)| p == peer).ok_or("no active session")?;
+    let files = still(app, key, peer)?;
     let sources: Vec<_> = picked.iter().filter_map(|k| docs::source(app, k)).collect();
     if sources.is_empty() {
         return Err("unreadable".into());
@@ -491,11 +499,11 @@ fn send<R: Runtime>(app: &AppHandle<R>, key: Key, peer: &str, picked: Vec<docs::
 #[tauri::command]
 pub async fn copy_fetch<R: Runtime>(app: AppHandle<R>, slot: u8, path: String, folder: bool) -> Result<String, String> {
     let key = (Role::Client, slot as u32);
-    transfers(&app, key)?;
+    let (_, peer) = transfers(&app, key)?;
     let app2 = app.clone();
     let into = tauri::async_runtime::spawn_blocking(move || received_dir(&app2)).await.map_err(|e| e.to_string())?;
-    let (files, _) = transfers(&app, key)?;
-    Ok(files.fetch(&path, folder, into))
+    // (The path is one of that computer.)
+    Ok(still(&app, key, &peer)?.fetch(&path, folder, into))
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -955,6 +963,22 @@ mod session_tests {
         phone.until(CLIENT, |i| i.status.state == State::Done).await;
         assert_eq!(std::fs::read(here.join("readme.txt")).unwrap(), b"hello");
         assert!(!phone.received("Game (1)").exists());
+        tasks.iter().for_each(|t| t.abort());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nothing_goes_to_another_computer_that_took_the_slot() {
+        let (phone, pair, other) = (Phone::new("slot"), Pair::new().await, Pair::new().await);
+        let app = phone.0.handle();
+        let mut tasks = pair.connect(&phone, &Arc::default()).await;
+        let (_, first) = transfers(app, CLIENT).unwrap();
+        assert!(still(app, CLIENT, &first).is_ok());
+        tasks.extend(other.connect(&phone, &Arc::default()).await);
+        assert!(still(app, CLIENT, &first).is_err());
+        let file = phone.dir().join("letter.txt");
+        std::fs::write(&file, "x").unwrap();
+        assert!(send(app, CLIENT, &first, vec![docs::key(&file)]).is_err());
+        assert!(sending(app).is_empty());
         tasks.iter().for_each(|t| t.abort());
     }
 
