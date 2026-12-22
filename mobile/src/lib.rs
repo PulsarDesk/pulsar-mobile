@@ -16,6 +16,7 @@ mod decode_caps;
 mod ds5;
 #[cfg(target_os = "android")]
 mod ds5_usb;
+mod guess_limit;
 mod host;
 mod identity;
 mod mobile_link;

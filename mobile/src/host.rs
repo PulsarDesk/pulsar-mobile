@@ -50,6 +50,7 @@ use pulsar_core::service::{
 };
 use crate::client::parse_mode;
 use crate::config::load_config;
+use crate::guess_limit::{self, Source};
 use crate::trust::AuthVia;
 
 // ── Session ID counter ────────────────────────────────────────────────────────
@@ -230,8 +231,8 @@ impl ScrollNotches {
 /// Per-peer kick handle. Notifying it causes the session task to exit cleanly.
 pub(crate) struct PeerHandle {
     pub(crate) kick: Arc<Notify>,
-    /// Control revoked: this session's input is dropped (Settings → "Start new connections
-    /// without control" seeds it; the connection list's control switch flips it).
+    /// Control revoked: this session's input and clipboard are dropped (Settings → "Start new
+    /// connections without control" seeds it; the connection list's control switch flips it).
     pub(crate) view_only: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -326,7 +327,8 @@ pub struct OnlineResult {
 /// Host-side auth race for one incoming session:
 ///
 /// 1. Read the client's first `Auth` message.
-/// 2. If it matches the OTP or standing connect-password → accept immediately.
+/// 2. If it matches the OTP or standing connect-password → accept immediately
+///    (`guess_limit` bounds the attempts; one over the limit goes on to 3).
 /// 3. Otherwise send `NeedPassword` (so the client prompts), emit `session-request`,
 ///    then race: UI `respond_request` **vs.** 30-second auto-deny.
 ///
@@ -372,9 +374,16 @@ async fn approval_race<R: Runtime>(
     let has_pw = first.as_ref().is_some_and(|a| !a.is_empty());
 
     let otp = host_state.otp.lock().unwrap().clone();
+    // Attempts are limited per source and in total (`guess_limit`). A client that proved the
+    // connect password before is counted by its key (verified by the session handshake).
+    let pubkey = sess.peer_pubkey().await;
+    let source = match pubkey {
+        Some(k) if crate::trust::knows_password(app, &k) => Source::Known(k),
+        _ => Source::net(sess.peer_addr().await.map(|a| a.ip())),
+    };
     // PAKE for new clients (the password never travels), plaintext compare for old ones.
     let cred = match first {
-        Some(a) => a.verify(sess, &otp, connect_password).await,
+        Some(a) => guess_limit::verify(&guess_limit::LIMITER, source, a, sess, &otp, connect_password).await,
         None => Credential::None,
     };
 
@@ -400,6 +409,9 @@ async fn approval_race<R: Runtime>(
     // Fast path: standing connect-password.
     if cred == Credential::Fixed {
         let _ = accept(sess).await;
+        if let Some(k) = pubkey {
+            crate::trust::note_password_client(app, &k, peer);
+        }
         return Some(AuthVia::Password);
     }
 
@@ -1096,12 +1108,17 @@ pub async fn go_online<R: Runtime>(
                         let mut data = DataHandlers::default();
                         // Two-way clipboard sync (clipsync.rs): the client's copies land on
                         // this phone's clipboard; the phone's own copies (read only while
-                        // Pulsar is focused) go out through this outbound channel.
+                        // Pulsar is focused) go out through this outbound channel. Neither while
+                        // the session is view-only.
                         let (clip_tx, clip_rx) = tokio::sync::mpsc::channel::<DataMsg>(8);
                         data.outbound = Some(clip_rx);
-                        crate::clipsync::register_host(sid, clip_tx);
+                        crate::clipsync::register_host(sid, clip_tx, view_only.clone());
                         let app_clip = app3.clone();
+                        let view_clip = view_only.clone();
                         data.on_clipboard = Box::new(move |text| {
+                            if view_clip.load(Ordering::Relaxed) {
+                                return;
+                            }
                             crate::clipsync::apply_remote(&app_clip, &text, |_| {});
                         });
                         // Pairing (PairRequest / Unpair): trust this session's key — at once
@@ -1384,7 +1401,8 @@ pub async fn disconnect_session<R: Runtime>(app: AppHandle<R>, sid: u32) -> Resu
 // ── set_peer_control ──────────────────────────────────────────────────────────
 
 /// Allow or block remote control for one connected session (`sid`). Blocked = view-only:
-/// its input is dropped (anything it held is let go). Emits `host-peer-control`.
+/// its input is dropped (anything it held is let go) and its clipboard is not synced. Emits
+/// `host-peer-control`.
 ///
 /// JS: `invoke('set_peer_control', { sid, allow })`
 #[tauri::command]

@@ -15,7 +15,7 @@ Part of the pulsar-mobile agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
   writes are allowed); phone → peer comes from a 500 ms poll of the plugin's `clipboardPoll`,
   which reads only while Pulsar's window is focused (Android 10+), so a copy in another app goes
   out when the user returns to Pulsar. Baseline uses the clip timestamp (no Android 12+ "pasted"
-  toast on connect). Untested on a device.
+  toast on connect). A view-only hosted session is left out, both ways. Untested on a device.
   call.rs: voice calls (protocol: pulsar-core `call`, same as desktop), as client (key = slot)
   and host (key = sid). Ringing, the peer's voice, an "incoming call" notification and a
   `microphone` foreground service while a call is up are the plugin's `CallAudio.kt` /
@@ -39,6 +39,10 @@ Part of the pulsar-mobile agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
   OTP, no approval sheet; pairing asks on the approval sheet unless the session proved a
   password; Settings → Paired devices lists / revokes) and `device_creds.json` (client: the
   host accepted our `pair_device`; Devices → ⋮ → Pair / Unpair).
+  guess_limit.rs: limits on password attempts against this phone as host (per source address,
+  plus a total for the connect password), counted before the check and refunded when right.
+  Clients that proved the connect password before (`password_clients.json`) have their own
+  limit, so strangers cannot use it up; over the limit the approval sheet still opens.
   pad_feed.rs: physical gamepads — Kotlin `PadInput` sends pad state over a loopback
   UDP socket (token-prefixed datagrams), forwarded to the active pane's host as
   `GamepadSlot`; neutral state on focus loss / pane change / session end; rumble back.

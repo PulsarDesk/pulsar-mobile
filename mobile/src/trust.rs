@@ -15,8 +15,10 @@
 //! - `device_creds.json` (client): per target, whether a host accepted our `PairRequest`.
 //!   The desktop also keeps a sealed connect password there; the mobile app saves none, so
 //!   `enc` / `pw` stay empty (kept so the file reads the same on both apps).
+//! - `password_clients.json` (host, phone only): the clients that proved the connect password;
+//!   only says whose attempts have their own limit (`guess_limit.rs`), grants no access.
 //!
-//! All three live in `<app_data_dir>` next to `identity.key` and `config.json`.
+//! All of them live in `<app_data_dir>` next to `identity.key` and `config.json`.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -356,6 +358,26 @@ pub(crate) fn add_paired<R: Runtime>(app: &AppHandle<R>, key: &[u8; 32], name: &
     }
     log::info!("pulsar host: pairing — client key trusted ({id}, {})", fingerprint(&key_hex(key)));
     let _ = app.emit("paired-devices-changed", ());
+}
+
+/// `password_clients.json` (host): client keys that proved the connect password. Not trusted,
+/// they still need it: their attempts are only counted apart from strangers' (`guess_limit`).
+fn password_clients_path<R: Runtime>(app: &AppHandle<R>) -> PathBuf {
+    data_file(app, "password_clients.json")
+}
+
+pub(crate) fn knows_password<R: Runtime>(app: &AppHandle<R>, key: &[u8; 32]) -> bool {
+    let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    TrustStore::load(&password_clients_path(app)).is_trusted(key)
+}
+
+pub(crate) fn note_password_client<R: Runtime>(app: &AppHandle<R>, key: &[u8; 32], label: &str) {
+    let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = password_clients_path(app);
+    let mut s = TrustStore::load(&path);
+    s.add(key, "", label, now_ms());
+    s.touch(key, now_ms());
+    s.save(&path);
 }
 
 pub(crate) fn remove_paired<R: Runtime>(app: &AppHandle<R>, key_hex: &str) -> bool {

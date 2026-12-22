@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pulsar_core::service::{send_data_via, DataMsg};
@@ -32,8 +32,10 @@ static ENABLED: AtomicBool = AtomicBool::new(true);
 /// What the watcher last observed in the local clipboard (`None` = no baseline yet: the next
 /// observation only sets it, so opening a session doesn't push whatever was copied before).
 static SEEN: Mutex<Option<String>> = Mutex::new(None);
-/// Hosted sessions' outbound side channel (`DataHandlers::outbound`), by host session id.
-static HOST_OUT: Mutex<Option<HashMap<u32, mpsc::Sender<DataMsg>>>> = Mutex::new(None);
+/// A hosted session's outbound side channel (`DataHandlers::outbound`) and its view-only flag.
+type HostOut = (mpsc::Sender<DataMsg>, Arc<AtomicBool>);
+/// Hosted sessions, by host session id.
+static HOST_OUT: Mutex<Option<HashMap<u32, HostOut>>> = Mutex::new(None);
 
 pub(crate) fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
@@ -46,9 +48,20 @@ pub fn set_clipboard_sync(enabled: bool) {
     *SEEN.lock().unwrap() = None;
 }
 
-/// A hosted session opened: its outbound sender receives local clipboard changes.
-pub(crate) fn register_host(sid: u32, tx: mpsc::Sender<DataMsg>) {
-    HOST_OUT.lock().unwrap().get_or_insert_with(HashMap::new).insert(sid, tx);
+/// A hosted session opened: its outbound sender receives local clipboard changes while
+/// `view_only` is not set.
+pub(crate) fn register_host(sid: u32, tx: mpsc::Sender<DataMsg>, view_only: Arc<AtomicBool>) {
+    HOST_OUT.lock().unwrap().get_or_insert_with(HashMap::new).insert(sid, (tx, view_only));
+}
+
+/// The hosted sessions a local copy goes to: all but the view-only ones.
+fn host_targets() -> Vec<mpsc::Sender<DataMsg>> {
+    let g = HOST_OUT.lock().unwrap();
+    g.iter()
+        .flat_map(|m| m.values())
+        .filter(|(_, view_only)| !view_only.load(Ordering::Relaxed))
+        .map(|(tx, _)| tx.clone())
+        .collect()
 }
 
 pub(crate) fn unregister_host(sid: u32) {
@@ -104,15 +117,10 @@ fn any_session<R: Runtime>(app: &AppHandle<R>) -> bool {
         || HOST_OUT.lock().unwrap().as_ref().is_some_and(|m| !m.is_empty())
 }
 
-/// Send `text` to every open session.
+/// Send `text` to every open session (a view-only hosted one excepted).
 async fn broadcast<R: Runtime>(app: &AppHandle<R>, text: String) {
     let clients: Vec<_> = app.state::<InputSenders>().0.lock().unwrap().values().cloned().collect();
-    let hosts: Vec<_> = HOST_OUT
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|m| m.values().cloned().collect())
-        .unwrap_or_default();
+    let hosts = host_targets();
     let msg = DataMsg::Clipboard(text);
     for s in clients {
         let _ = send_data_via(&s, &msg).await;
@@ -183,4 +191,21 @@ pub(crate) fn spawn_watcher<R: Runtime>(app: AppHandle<R>) {
             broadcast(&app, text).await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn view_only_sessions_get_no_local_copies() {
+        let (tx, _rx) = mpsc::channel(1);
+        let view_only = Arc::new(AtomicBool::new(true));
+        register_host(1, tx, view_only.clone());
+        assert!(host_targets().is_empty());
+        view_only.store(false, Ordering::Relaxed);
+        assert_eq!(host_targets().len(), 1);
+        unregister_host(1);
+        assert!(host_targets().is_empty());
+    }
 }
