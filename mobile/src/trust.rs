@@ -47,13 +47,22 @@ fn now_ms() -> u64 {
 }
 
 /// Write `json` to a sibling `.tmp` file, then rename it over `path`, so a crash mid-write
-/// can't leave a truncated file that silently resets every pin / pairing.
+/// can't leave a truncated file that silently resets every pin / pairing. Flushed to the disk
+/// before the rename: a power loss could otherwise leave the new name on an empty file.
 fn atomic_write_json(path: &Path, json: &str) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, json).is_ok() {
+    let write = || {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(json.as_bytes())?;
+        f.sync_all()
+    };
+    if let Err(e) = write() {
+        log::warn!("pulsar trust: could not write {}: {e}", tmp.display());
+    } else {
         if let Err(e) = std::fs::rename(&tmp, path) {
             log::warn!("pulsar trust: rename failed, falling back to direct write: {e}");
             let _ = std::fs::write(path, json);
