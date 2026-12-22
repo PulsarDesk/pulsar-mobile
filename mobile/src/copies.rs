@@ -376,12 +376,21 @@ fn not_read<R: Runtime>(app: &AppHandle<R>, key: Key, mut item: Item) {
     }
 }
 
+/// What a received copy is called here: a single file or folder may have got another name, as nothing
+/// is overwritten.
+fn received_name(s: &Status) -> String {
+    match &s.saved[..] {
+        [one] => one.file_name().map_or_else(|| s.name.clone(), |n| n.to_string_lossy().into_owned()),
+        _ => s.name.clone(),
+    }
+}
+
 /// A received copy is complete: post the notification, and tell the UI how to open it.
 fn finish_received<R: Runtime>(app: &AppHandle<R>, key: Key, mut item: Item) {
     if item.status.saved.is_empty() {
         return;
     }
-    let p = match app.pulsar_video().finish_received(&item.status.saved, &item.status.name) {
+    let p = match app.pulsar_video().finish_received(&item.status.saved, &received_name(&item.status)) {
         Ok(p) if p.ok => p,
         Ok(p) => return log::warn!("copies: received, but not announced: {}", p.error),
         Err(e) => return log::warn!("copies: received, but not announced: {e}"),
@@ -632,6 +641,17 @@ mod tests {
         assert!(v["question"].is_null());
         assert_eq!(serde_json::from_str::<Role>(r#""host""#).unwrap(), Role::Host);
         assert!(matches!(serde_json::from_str::<Action>(r#""new_copy""#).unwrap(), Action::NewCopy));
+    }
+
+    #[test]
+    fn a_received_file_is_announced_by_the_name_it_got() {
+        let saved = |all: &[&str]| Status {
+            name: "photo.jpg".into(),
+            saved: all.iter().map(PathBuf::from).collect(),
+            ..Status::default()
+        };
+        assert_eq!(received_name(&saved(&["/dl/photo (1).jpg"])), "photo (1).jpg");
+        assert_eq!(received_name(&saved(&["/dl/a", "/dl/b"])), "photo.jpg");
     }
 
     #[test]
