@@ -1025,6 +1025,34 @@ mod session_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn sent_again_right_after_a_cancel_is_another_copy() {
+        let (phone, pair) = (Phone::new("anew"), Pair::new().await);
+        let computer = phone.dir().join("computer");
+        let tasks = pair.connect_to(&phone, &Arc::default(), Some(computer.clone())).await;
+        let from = game(&phone.dir().join("src"), 100 << 20);
+        let first = phone.send(&from);
+        phone.until(CLIENT, |i| i.status.bytes > 5 << 20).await;
+        phone.act(&first, Action::Cancel);
+        let second = phone.send(&from);
+        assert_ne!(first, second);
+        // What the first one completed is there, so this is asked about.
+        phone.until(CLIENT, |i| i.status.id == second && asks(i)).await;
+        phone.act(&second, Action::Update);
+        // Each has its own line, and what the first one says last changes nothing for the second.
+        phone.until(CLIENT, |i| i.status.id == second && i.status.state == State::Done).await;
+        let states: Vec<_> = copy_list(phone.0.handle().clone(), Role::Client, 0)
+            .items
+            .into_iter()
+            .map(|i| (i.status.id, i.status.state))
+            .collect();
+        assert_eq!(states, [(first, State::Failed(Reason::Cancelled)), (second, State::Done)]);
+        let big = std::fs::read(computer.join("saved/Game/data/big.pak")).unwrap();
+        assert!(big == std::fs::read(from.join("data/big.pak")).unwrap());
+        phone.nothing_is_sent().await;
+        tasks.iter().for_each(|t| t.abort());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_folder_that_exists_here_is_asked_about_when_it_is_fetched() {
         let (phone, pair) = (Phone::new("fetch"), Pair::new().await);
         let computer = phone.dir().join("computer");
@@ -1140,8 +1168,6 @@ mod session_tests {
         phone.act(&id, Action::Pause);
         phone.until(CLIENT, |i| i.status.state == State::Paused(Reason::Paused)).await;
         std::fs::rename(&from, phone.dir().join("elsewhere")).unwrap();
-        // The engine tells "paused" a few milliseconds before it takes a "resume".
-        tokio::time::sleep(Duration::from_millis(300)).await;
         phone.act(&id, Action::Resume);
         phone.until(CLIENT, |i| i.status.state == State::Paused(Reason::SourceLost)).await;
         tasks.iter().for_each(|t| t.abort());

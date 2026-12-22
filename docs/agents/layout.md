@@ -41,6 +41,7 @@ Part of the pulsar-mobile agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
   without a permission, 9 and 10 with WRITE_EXTERNAL_STORAGE), else to the app's external files
   folder. `ReceivedFiles.kt` then posts one notification per copy with Open / Share; a copy of
   several files opens their folder.
+  A cancelled copy keeps its id and its row; the same files sent again are another copy with a new id.
   Relay limit: a copy stops with `relay_limit` and waits for "Continue" in a new session.
   `relay_spent` says that this very session used it up; "Continue" is hidden then, as it does nothing.
   While a copy runs the plugin's `copyAwake` holds a partial wake lock and a Wi-Fi lock, renewed
