@@ -97,7 +97,7 @@ pub(crate) struct DocTree {
     root: String,
     /// Where files are copied that need it, and how much is free there.
     temp: PathBuf,
-    free: fn(&Path) -> Option<u64>,
+    pub(crate) free: fn(&Path) -> Option<u64>,
     /// Real sizes, of the files whose provider does not know or say them right.
     sizes: Mutex<HashMap<String, (Told, u64)>>,
     staged: Mutex<Option<Staged>>,
@@ -120,6 +120,18 @@ thread_local! {
 }
 
 static NUMBER: AtomicU64 = AtomicU64::new(0);
+
+/// Picked documents ([`DocTree::root`]) of which something did not fit on this phone. The engine
+/// only knows that it could not be read.
+static FULL: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Did one of these not fit since the last time this was asked?
+pub(crate) fn was_full(at: &[String]) -> bool {
+    let mut full = FULL.lock().unwrap();
+    let before = full.len();
+    full.retain(|f| !at.contains(f));
+    full.len() < before
+}
 
 impl DocTree {
     pub(crate) fn new(provider: Box<dyn Provider>, root: String, temp: PathBuf) -> Self {
@@ -164,9 +176,18 @@ impl DocTree {
         Ok(size)
     }
 
+    fn stage(&self, uri: &str, told: Told, from: File) -> Result<File> {
+        self.copy(uri, told, from).inspect_err(|e| {
+            let mut full = FULL.lock().unwrap();
+            if e.kind() == ErrorKind::StorageFull && !full.contains(&self.root) {
+                full.push(self.root.clone());
+            }
+        })
+    }
+
     /// Copy what cannot be read in place. The copy has no name (where the system allows that), so it
     /// is gone when it is closed, however the app ends.
-    fn stage(&self, uri: &str, told: Told, mut from: File) -> Result<File> {
+    fn copy(&self, uri: &str, told: Told, mut from: File) -> Result<File> {
         // One at a time: the one before may still be here.
         self.staged.lock().unwrap().take();
         std::fs::create_dir_all(&self.temp)?;
@@ -283,6 +304,7 @@ fn temp_dir<R: Runtime>(app: &AppHandle<R>) -> PathBuf {
 /// Send `doc`, wherever `key` says it is.
 pub(crate) fn source<R: Runtime>(app: &AppHandle<R>, key: &Key) -> Option<Source> {
     let (provider, root) = platform::provider(app, &key.at)?;
+    was_full(std::slice::from_ref(&root));
     let tree = DocTree::new(provider, root, temp_dir(app));
     let json = serde_json::to_string(key).ok()?;
     Some(Source::tree(plain(&key.name), Arc::new(tree)).key(json))

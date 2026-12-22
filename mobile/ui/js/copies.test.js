@@ -16,7 +16,7 @@ const GB = 1024 ** 3;
 const copy = {
 	role: 'client', session: 0, id: 'a', name: 'Portal', outgoing: false, state: 'running', files: 120, files_total: 4000,
 	bytes: GB, bytes_total: 4 * GB, bytes_per_s: 35 * 1024 * 1024, problems: [], problem_count: 0, links: 0,
-	confirmed: true, question: null, relay_spent: false, uri: '', mime: '', location: '',
+	confirmed: true, question: null, relay_spent: false, phone_full: false, uri: '', mime: '', location: '',
 };
 // pulsar-core `transfer::Reason`.
 const REASONS = ['cancelled', 'paused', 'disconnected', 'no_control', 'no_space', 'refused', 'busy', 'disk_error', 'not_found',
@@ -55,6 +55,8 @@ describe('a copy in words', () => {
 		const full = { ...copy, state: 'paused', reason: 'no_space' };
 		expect(reasonText(full, t)).toContain('this phone');
 		expect(reasonText({ ...full, outgoing: true }, t)).toContain('other device');
+		// A cloud file that has to be stored here first.
+		expect(reasonText({ ...full, outgoing: true, reason: 'not_found', phone_full: true }, t)).toBe(en['m.copy.why.no_space_here']);
 		// The files were picked on the other device: "pick them again" is no advice here.
 		const lost = { ...copy, state: 'paused', reason: 'source_lost' };
 		expect(reasonText({ ...lost, outgoing: true }, t)).toContain('Pick them again');

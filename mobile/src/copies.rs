@@ -59,6 +59,8 @@ pub struct Item {
     status: Status,
     /// Paused with `relay_limit` by this very session: only a new one can go on with it.
     relay_spent: bool,
+    /// Nothing could be read because this phone has no room for it (`docs.rs`, staging).
+    phone_full: bool,
     /// Received and complete: for Open / Share, with a path to show.
     uri: String,
     mime: String,
@@ -72,6 +74,7 @@ impl Item {
             session: key.1,
             status,
             relay_spent: false,
+            phone_full: false,
             uri: String::new(),
             mime: String::new(),
             location: String::new(),
@@ -109,6 +112,7 @@ impl Live {
                 // It was on its way here. One that was stopped by an earlier session comes paused.
                 let on = matches!(self.items[i].status.state, State::Waiting | State::Running);
                 self.items[i].relay_spent = limit && (on || self.items[i].relay_spent);
+                self.items[i].phone_full &= self.items[i].status.state == status.state;
                 self.items[i].status = status;
                 self.items[i].clone()
             }
@@ -351,23 +355,26 @@ fn unread(state: &State) -> Option<State> {
     }
 }
 
-/// The picked files could not be read: find out whether the right to is gone, then tell the UI.
+/// The picked files could not be read: find out whether there was no room for it or the right to is
+/// gone, then tell the UI.
 fn not_read<R: Runtime>(app: &AppHandle<R>, key: Key, mut item: Item) {
     let copies = app.state::<Copies>();
     let at = {
         let _g = copies.sending.lock().unwrap();
         sending(app).remove(&item.status.id).unwrap_or_default()
     };
-    let lost = docs::reach(app, &at, false).len() < at.len();
-    if let Some(state) = unread(&item.status.state).filter(|_| lost) {
-        let was = std::mem::replace(&mut item.status.state, state);
-        if let Some(l) = copies.live.lock().unwrap().get_mut(&key) {
-            match l.items.iter_mut().find(|i| i.status.id == item.status.id) {
-                Some(i) if i.status.state == was => i.status.state = item.status.state.clone(),
-                // It went on meanwhile, and said so.
-                Some(_) => return,
-                None => {}
-            }
+    let was = item.status.state.clone();
+    item.phone_full |= docs::was_full(&at);
+    let lost = !item.phone_full && docs::reach(app, &at, false).len() < at.len();
+    if let Some(state) = unread(&was).filter(|_| lost) {
+        item.status.state = state;
+    }
+    if let Some(l) = copies.live.lock().unwrap().get_mut(&key) {
+        match l.items.iter_mut().find(|i| i.status.id == item.status.id) {
+            Some(i) if i.status.state == was => *i = item.clone(),
+            // It went on meanwhile, and said so.
+            Some(_) => return,
+            None => {}
         }
     }
     let _ = app.emit("copy-status", &item);
@@ -976,6 +983,7 @@ mod session_tests {
         tasks.extend(other.connect(&phone, &Arc::default()).await);
         assert!(still(app, CLIENT, &first).is_err());
         let file = phone.dir().join("letter.txt");
+        std::fs::create_dir_all(phone.dir()).unwrap();
         std::fs::write(&file, "x").unwrap();
         assert!(send(app, CLIENT, &first, vec![docs::key(&file)]).is_err());
         assert!(sending(app).is_empty());
@@ -1003,7 +1011,7 @@ mod session_tests {
         let new = Phone::new(name);
         let (from, to) = (old.dir().join("transfers"), new.dir().join("transfers"));
         std::fs::create_dir_all(to.join("client")).unwrap();
-        std::fs::copy(from.join("sending.json"), to.join("sending.json")).unwrap();
+        let _ = std::fs::copy(from.join("sending.json"), to.join("sending.json"));
         for e in std::fs::read_dir(from.join("client")).unwrap().flatten() {
             std::fs::copy(e.path(), to.join("client").join(e.file_name())).unwrap();
         }
@@ -1065,6 +1073,28 @@ mod session_tests {
         tasks.iter().for_each(|t| t.abort());
     }
 
+    fn told(phone: &Phone) -> Arc<Mutex<Vec<serde_json::Value>>> {
+        use tauri::Listener as _;
+        let told: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
+        let t = told.clone();
+        phone.0.listen_any("copy-status", move |e| t.lock().unwrap().push(serde_json::from_str(e.payload()).unwrap()));
+        told
+    }
+
+    #[test]
+    fn unread_files_are_not_reported_once_the_copy_went_on() {
+        let phone = Phone::new("late");
+        let app = phone.0.handle();
+        let status = |state| Status { id: "a".into(), outgoing: true, state, ..Status::default() };
+        let mut live = Live { gen: 0, files: None, peer: "aa".into(), items: Vec::new() };
+        live.update(CLIENT, status(State::Running));
+        app.state::<Copies>().live.lock().unwrap().insert(CLIENT, live);
+        let told = told(&phone);
+        not_read(app, CLIENT, Item::new(CLIENT, status(State::Paused(Reason::Unreadable))));
+        assert!(told.lock().unwrap().is_empty(), "an old state replaced a newer one");
+        assert_eq!(phone.item(CLIENT).unwrap().status.state, State::Running);
+    }
+
     /// A provider that answers with a pipe, and knows neither the size nor the time.
     #[cfg(unix)]
     struct Pipe(Arc<Vec<u8>>);
@@ -1085,6 +1115,28 @@ mod session_tests {
             std::thread::spawn(move || std::io::Write::write_all(&mut to, &bytes));
             Ok(std::os::fd::OwnedFd::from(from).into())
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_room_for_a_pipe_is_said_so() {
+        let (phone, pair) = (Phone::new("noroom"), Pair::new().await);
+        let tasks = pair.connect(&phone, &Arc::default()).await;
+        let told = told(&phone);
+        let mut tree = docs::DocTree::new(Box::new(Pipe(Arc::new(vec![1; 1000]))), "cloud:full".into(), phone.dir());
+        tree.free = |_| Some(0);
+        let (files, _) = transfers(phone.0.handle(), CLIENT).unwrap();
+        {
+            // As `send` does.
+            let copies = phone.0.state::<Copies>();
+            let _g = copies.sending.lock().unwrap();
+            let id = files.send(vec![transfer::Source::tree("cloud.bin", Arc::new(tree))], "");
+            keep_sending(phone.0.handle(), &Sending::from([(id, vec!["cloud:full".to_string()])]));
+        }
+        phone.until(CLIENT, |i| i.over() && i.phone_full).await;
+        let said = told.lock().unwrap().iter().filter(|i| i["state"] == "failed" && i["role"] == "client").cloned().collect::<Vec<_>>();
+        assert!(!said.is_empty() && said.iter().all(|i| i["phone_full"] == true), "{said:?}");
+        tasks.iter().for_each(|t| t.abort());
     }
 
     #[cfg(unix)]

@@ -59,7 +59,8 @@ Part of the pulsar-mobile agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
   apps). A pipe can only be read once, from its start, but the engine reads at any offset, goes on in
   the middle and must know the size first. Such a file is copied to the app's cache when its turn
   comes, one at a time, without a name, so nothing is left behind. No room for it (256 MB stay
-  free): it counts as unreadable.
+  free): the engine counts it as unreadable. If that ends or pauses the whole copy, `phone_full` says
+  why; a file left out of a folder is only named.
   Restart: the engine hands back the source's key (`docs::Key`), and `Config::restore` makes it
   again. Android: the document's address; the right to it is kept with
   `takePersistableUriPermission`. `transfers/sending.json` lists the documents of unfinished copies,

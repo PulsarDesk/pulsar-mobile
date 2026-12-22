@@ -3,7 +3,7 @@
  * the copies of one session (session/files.js) or of every guest (screens/host.js).
  *
  * The Rust side (copies.rs) reports by an event: `copy-status` (an item: the engine's Status plus
- * role, session, relay_spent, uri, mime, location).
+ * role, session, relay_spent, phone_full, uri, mime, location).
  */
 
 import { invoke, listen } from './tauri.js';
@@ -48,7 +48,7 @@ export function reasonText(c, tr = t) {
 	const why = REASONS.has(c.reason) ? c.reason : 'other';
 	if (why === 'no_control' && c.role === 'host') return tr('m.copy.why.no_control_here');
 	// Whose disk is full: ours when we receive.
-	if (why === 'no_space' && !c.outgoing) return tr('m.copy.why.no_space_here');
+	if ((why === 'no_space' && !c.outgoing) || c.phone_full) return tr('m.copy.why.no_space_here');
 	// Picked on the other device: nobody here can pick them again.
 	if (why === 'source_lost' && !c.outgoing) return tr('m.copy.why.unreadable');
 	// Stopped by an earlier connection: this one has its own allowance.
