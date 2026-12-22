@@ -359,12 +359,14 @@ impl<R: Runtime> PulsarVideo<R> {
     self.0.run_mobile_plugin("receivedDirs", ()).map_err(Into::into)
   }
 
-  /// A received file or folder is complete: tells how to open it, copies a file to the public
-  /// Downloads where it could not be written there, and posts the notification. Rust-only.
-  pub fn finish_received(&self, path: &str) -> crate::Result<PublishedFile> {
+  /// What was received as `name` is complete, and saved at `paths`: tells how to open it, moves
+  /// files to the public Downloads where they could not be written there, and posts the
+  /// notification. Rust-only.
+  pub fn finish_received(&self, paths: &[std::path::PathBuf], name: &str) -> crate::Result<PublishedFile> {
+    let paths = paths.iter().map(|p| p.to_string_lossy()).collect();
     self
       .0
-      .run_mobile_plugin("finishReceived", PathArgs { path })
+      .run_mobile_plugin("finishReceived", ReceivedArgs { paths, name })
       .map_err(Into::into)
   }
 
@@ -372,6 +374,19 @@ impl<R: Runtime> PulsarVideo<R> {
   pub fn pick_docs(&self, folder: bool) -> crate::Result<Vec<Doc>> {
     let r: Docs = self.0.run_mobile_plugin("pickDocs", PickArgs { folder })?;
     Ok(r.docs)
+  }
+
+  /// What a picked document, or one below a picked folder, is now. Rust-only.
+  pub fn describe_doc(&self, uri: &str) -> crate::Result<Doc> {
+    self.0.run_mobile_plugin("describeDoc", UriArgs { uri, mime: "" }).map_err(Into::into)
+  }
+
+  /// Keep the right to read these picked documents over a restart of the app, where their provider
+  /// allows that. Returns those the app may read now. `only`: the kept rights to all others are
+  /// given back. Rust-only.
+  pub fn keep_docs(&self, uris: &[String], only: bool) -> crate::Result<Vec<String>> {
+    let r: Uris = self.0.run_mobile_plugin("keepDocs", KeepArgs { uris, only })?;
+    Ok(r.uris)
   }
 
   /// The entries of a picked folder, or of one below it. Rust-only.
@@ -796,8 +811,15 @@ struct NotifyArgs<'a> {
 }
 
 #[derive(Serialize)]
-struct PathArgs<'a> {
-  path: &'a str,
+struct ReceivedArgs<'a> {
+  paths: Vec<std::borrow::Cow<'a, str>>,
+  name: &'a str,
+}
+
+#[derive(Serialize)]
+struct KeepArgs<'a> {
+  uris: &'a [String],
+  only: bool,
 }
 
 #[derive(Serialize)]

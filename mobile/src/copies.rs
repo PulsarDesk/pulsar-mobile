@@ -7,14 +7,17 @@
 //!
 //! - Received: Downloads/Pulsar Received, written there directly where the phone allows it
 //!   ([`received_dir`]), so a large copy needs its space once.
-//! - Sent: picked documents are copied to the app's storage first (`outbox.rs`).
+//! - Sent: picked documents are read where they are (`docs.rs`).
+//! - A folder that exists at the target: whoever starts the copy is asked, so this phone's user for
+//!   what it sends and fetches. A guest of this phone is not: it always gets a new copy, as it cannot
+//!   see what it would replace.
 //! - Resume state: `<app data>/transfers/<role>`. Apart, because the engine goes on with whatever
 //!   it finds for a peer: with one folder a computer that connects to the phone would be asked to
 //!   go on with what the phone had sent to it as a client, refuse, and end it.
 //!
-//! Events: `copy-status` ([`Item`]), `copy-removed` `{ role, session, id }`.
+//! Event: `copy-status` ([`Item`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,11 +27,11 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 use pulsar_core::service::DataMsg;
-use pulsar_core::transfer::{self, Config, Peer, Reason, Source, State, Status, Transfers};
+use pulsar_core::transfer::{self, Config, Existing, Peer, Reason, State, Status, Transfers};
 use pulsar_core::Session;
-use tauri_plugin_pulsar_video::{Doc, PulsarVideoExt as _};
+use tauri_plugin_pulsar_video::PulsarVideoExt as _;
 
-use crate::outbox::{self, Fail};
+use crate::docs;
 
 /// Unfinished copies are kept this long.
 const KEPT: Duration = Duration::from_secs(14 * 24 * 3600);
@@ -54,14 +57,12 @@ pub struct Item {
     session: u32,
     #[serde(flatten)]
     status: Status,
-    /// Picked files are being copied to the app's storage; `id` is ours, not the engine's.
-    preparing: bool,
+    /// Paused with `relay_limit` by this very session: only a new one can go on with it.
+    relay_spent: bool,
     /// Received and complete: for Open / Share, with a path to show.
     uri: String,
     mime: String,
     location: String,
-    /// Picked files that could not be read, so they were never offered to the engine.
-    left_out: Vec<String>,
 }
 
 impl Item {
@@ -70,37 +71,15 @@ impl Item {
             role: key.0,
             session: key.1,
             status,
-            preparing: false,
+            relay_spent: false,
             uri: String::new(),
             mime: String::new(),
             location: String::new(),
-            left_out: Vec::new(),
         }
     }
 
     fn over(&self) -> bool {
         matches!(self.status.state, State::Done | State::Failed(_))
-    }
-}
-
-fn blank(id: String, peer: String, outgoing: bool, name: String, state: State) -> Status {
-    Status {
-        id,
-        peer,
-        outgoing,
-        name,
-        state,
-        files: 0,
-        bytes: 0,
-        files_total: None,
-        bytes_total: None,
-        bytes_per_s: 0,
-        current: String::new(),
-        problems: Vec::new(),
-        problem_count: 0,
-        links: 0,
-        saved_as: None,
-        confirmed: true,
     }
 }
 
@@ -124,8 +103,12 @@ impl Live {
     fn update(&mut self, key: Key, status: Status) -> Update {
         let i = self.items.iter().position(|i| i.status.id == status.id);
         let moved = status.state == State::Running && i.is_none_or(|i| self.items[i].status.bytes != status.bytes);
+        let limit = status.state == State::Paused(Reason::RelayLimit);
         let item = match i {
             Some(i) => {
+                // It was on its way here. One that was stopped by an earlier session comes paused.
+                let on = matches!(self.items[i].status.state, State::Waiting | State::Running);
+                self.items[i].relay_spent = limit && (on || self.items[i].relay_spent);
                 self.items[i].status = status;
                 self.items[i].clone()
             }
@@ -142,16 +125,17 @@ impl Live {
     }
 }
 
+/// The documents each copy sends ([`docs::Key::at`]), by its id.
+type Sending = HashMap<String, Vec<String>>;
+
 #[derive(Default)]
 pub struct Copies {
     live: Mutex<HashMap<Key, Live>>,
-    /// Being prepared, and given up by the user.
-    cancelled: Mutex<HashSet<String>>,
     awake: Mutex<Option<Instant>>,
-    /// Held from `send` until the outbox knows the transfer's id: it may be over before that.
-    outbox: Mutex<()>,
+    /// Held while the list of what is being sent ([`sending`]) and the rights to read it change, and
+    /// from `send` until the list has the copy: it may be over before that.
+    sending: Mutex<()>,
     gens: AtomicU64,
-    prepared: AtomicU64,
 }
 
 fn data_dir<R: Runtime>(app: &AppHandle<R>) -> PathBuf {
@@ -165,22 +149,57 @@ fn state_dir<R: Runtime>(app: &AppHandle<R>, role: Role) -> PathBuf {
     })
 }
 
-fn outbox_dir<R: Runtime>(app: &AppHandle<R>) -> PathBuf {
-    data_dir(app).join("outbox")
-}
-
 /// App start: drop what nobody will go on with.
 pub(crate) fn tidy<R: Runtime>(app: &AppHandle<R>) {
-    // Listed now: what is prepared from here on is not a leftover.
-    let leftovers = outbox::all(&outbox_dir(app));
     let app = app.clone();
     std::thread::spawn(move || {
         for role in [Role::Client, Role::Host] {
             transfer::sweep(&state_dir(&app, role), KEPT);
         }
+        let copies = app.state::<Copies>();
+        let _g = copies.sending.lock().unwrap();
         let known = transfer::stored(&state_dir(&app, Role::Client));
-        outbox::clean(&leftovers, |id| known.iter().any(|s| s.id == id));
+        let mut list = sending(&app);
+        list.retain(|id, _| known.iter().any(|s| s.id == *id));
+        keep_sending(&app, &list);
     });
+}
+
+// ── What is being sent ───────────────────────────────────────────────────────
+
+fn sending_file<R: Runtime>(app: &AppHandle<R>) -> PathBuf {
+    data_dir(app).join("transfers").join("sending.json")
+}
+
+fn sending<R: Runtime>(app: &AppHandle<R>) -> Sending {
+    std::fs::read(sending_file(app)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// Store the list. The rights to read any other document are given back.
+fn keep_sending<R: Runtime>(app: &AppHandle<R>, list: &Sending) {
+    let file = sending_file(app);
+    let stored = file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
+        let new = file.with_extension("new");
+        std::fs::write(&new, serde_json::to_vec(list)?)?;
+        std::fs::rename(&new, &file)
+    });
+    if let Err(e) = stored {
+        log::warn!("copies: the list of what is sent was not stored: {e}");
+    }
+    let at: Vec<_> = list.values().flatten().cloned().collect();
+    docs::reach(app, &at, true);
+}
+
+/// These copies are over.
+fn sent<R: Runtime>(app: &AppHandle<R>, ids: &[String]) {
+    let copies = app.state::<Copies>();
+    let _g = copies.sending.lock().unwrap();
+    let mut list = sending(app);
+    let before = list.len();
+    list.retain(|id, _| !ids.contains(id));
+    if list.len() != before {
+        keep_sending(app, &list);
+    }
 }
 
 // ── Where received files go ──────────────────────────────────────────────────
@@ -220,7 +239,10 @@ fn received_dir<R: Runtime>(app: &AppHandle<R>) -> PathBuf {
 
 /// Viewing a computer: call it once the session runs, and [`down`] when it is over.
 pub(crate) async fn client_up<R: Runtime>(app: &AppHandle<R>, slot: u8, session: &Session) -> Transfers {
-    let config = Config::new(state_dir(app, Role::Client));
+    let mut config = Config::new(state_dir(app, Role::Client));
+    config.existing = Existing::Ask;
+    let app2 = app.clone();
+    config.restore = Arc::new(move |key| docs::restore(&app2, key));
     up(app, (Role::Client, slot as u32), session, config).await
 }
 
@@ -235,8 +257,12 @@ pub(crate) async fn host_up<R: Runtime>(
     let mut config = Config::new(state_dir(app, Role::Host));
     config.allowed = Arc::new(move || !view_only.load(Ordering::Relaxed));
     let app2 = app.clone();
-    // Always the one folder, whatever the guest would like: it cannot browse this phone.
-    config.accept = Arc::new(move |_| Ok(received_dir(&app2)));
+    // Always the one folder, whatever the guest would like: it cannot browse this phone. What goes on
+    // stays where it began. (`overwrite` is not set: a guest never changes what is there.)
+    config.accept = Arc::new(move |o| match &o.target {
+        Some(t) if o.going_on => Ok(t.clone()),
+        _ => Ok(received_dir(&app2).into()),
+    });
     up(app, (Role::Host, sid), session, config).await
 }
 
@@ -266,14 +292,16 @@ pub(crate) fn forget<R: Runtime>(app: &AppHandle<R>, role: Role, key: &[u8; 32])
     let peer = crate::trust::key_hex(key);
     for ((r, _), l) in app.state::<Copies>().live.lock().unwrap().iter() {
         if let Some(files) = l.files.as_ref().filter(|_| *r == role && l.peer == peer) {
-            l.items.iter().filter(|i| !i.over() && !i.preparing).for_each(|i| files.cancel(&i.status.id));
+            l.items.iter().filter(|i| !i.over()).for_each(|i| files.cancel(&i.status.id));
         }
     }
     let dir = state_dir(app, role);
     let left = transfer::stored(&dir);
     transfer::forget_peer(&dir, key);
     if role == Role::Client {
-        left.iter().filter(|s| s.peer == peer).for_each(|s| outbox::release(&outbox_dir(app), &s.id));
+        let ids: Vec<_> = left.into_iter().filter(|s| s.peer == peer).map(|s| s.id).collect();
+        let app = app.clone();
+        std::thread::spawn(move || sent(&app, &ids));
     }
 }
 
@@ -293,34 +321,71 @@ fn on_status<R: Runtime>(app: &AppHandle<R>, key: Key, gen: u64, status: Status)
         }
     };
     let Update { item, moved } = update;
-    let _ = app.emit("copy-status", &item);
     keep_awake(app, moved);
+    if item.status.outgoing && unread(&item.status.state).is_some() {
+        let app = app.clone();
+        std::thread::spawn(move || not_read(&app, key, item));
+        return;
+    }
+    let _ = app.emit("copy-status", &item);
     if !item.over() {
         return;
     }
     let app = app.clone();
     std::thread::spawn(move || {
         if item.status.outgoing {
-            let copies = app.state::<Copies>();
-            let _g = copies.outbox.lock().unwrap();
-            outbox::release(&outbox_dir(&app), &item.status.id);
+            sent(&app, &[item.status.id]);
         } else if item.status.state == State::Done {
             finish_received(&app, key, item);
         }
     });
 }
 
+/// Did it stop because nothing could be read? Then the state to show when the reason is that the
+/// app may not read it any more.
+fn unread(state: &State) -> Option<State> {
+    match state {
+        State::Paused(Reason::Unreadable | Reason::NotFound) => Some(State::Paused(Reason::SourceLost)),
+        State::Failed(Reason::Unreadable | Reason::NotFound) => Some(State::Failed(Reason::SourceLost)),
+        _ => None,
+    }
+}
+
+/// The picked files could not be read: find out whether the right to is gone, then tell the UI.
+fn not_read<R: Runtime>(app: &AppHandle<R>, key: Key, mut item: Item) {
+    let copies = app.state::<Copies>();
+    let at = {
+        let _g = copies.sending.lock().unwrap();
+        sending(app).remove(&item.status.id).unwrap_or_default()
+    };
+    let lost = docs::reach(app, &at, false).len() < at.len();
+    if let Some(state) = unread(&item.status.state).filter(|_| lost) {
+        let was = std::mem::replace(&mut item.status.state, state);
+        if let Some(l) = copies.live.lock().unwrap().get_mut(&key) {
+            match l.items.iter_mut().find(|i| i.status.id == item.status.id) {
+                Some(i) if i.status.state == was => i.status.state = item.status.state.clone(),
+                // It went on meanwhile, and said so.
+                Some(_) => return,
+                None => {}
+            }
+        }
+    }
+    let _ = app.emit("copy-status", &item);
+    if item.over() {
+        sent(app, &[item.status.id]);
+    }
+}
+
 /// A received copy is complete: post the notification, and tell the UI how to open it.
 fn finish_received<R: Runtime>(app: &AppHandle<R>, key: Key, mut item: Item) {
-    let Some(path) = item.status.saved_as.clone() else { return };
-    let p = match app.pulsar_video().finish_received(&path.to_string_lossy()) {
+    if item.status.saved.is_empty() {
+        return;
+    }
+    let p = match app.pulsar_video().finish_received(&item.status.saved, &item.status.name) {
         Ok(p) if p.ok => p,
         Ok(p) => return log::warn!("copies: received, but not announced: {}", p.error),
         Err(e) => return log::warn!("copies: received, but not announced: {e}"),
     };
-    if p.copied {
-        let _ = std::fs::remove_file(&path);
-    }
     (item.uri, item.mime, item.location) = (p.uri, p.mime, p.location);
     if let Some(l) = app.state::<Copies>().live.lock().unwrap().get_mut(&key) {
         if let Some(i) = l.items.iter_mut().find(|i| i.status.id == item.status.id) {
@@ -343,7 +408,7 @@ fn keep_awake<R: Runtime>(app: &AppHandle<R>, moved: bool) {
             *awake = Some(Instant::now());
             true
         } else {
-            let running = |i: &Item| i.preparing || i.status.state == State::Running;
+            let running = |i: &Item| i.status.state == State::Running;
             let live = copies.live.lock().unwrap();
             if awake.is_none() || live.values().any(|l| l.items.iter().any(running)) {
                 return;
@@ -361,48 +426,6 @@ fn keep_awake<R: Runtime>(app: &AppHandle<R>, moved: bool) {
 }
 
 // ── Sending picked files ─────────────────────────────────────────────────────
-
-#[cfg(target_os = "android")]
-struct Picked<R: Runtime>(AppHandle<R>);
-
-#[cfg(target_os = "android")]
-impl<R: Runtime> outbox::Tree for Picked<R> {
-    fn list(&self, folder: &Doc) -> Result<Vec<Doc>, String> {
-        self.0.pulsar_video().list_docs(&folder.uri).map_err(|e| e.to_string())
-    }
-
-    fn open(&self, file: &Doc) -> Result<std::fs::File, String> {
-        use std::os::fd::FromRawFd as _;
-        let fd = self.0.pulsar_video().open_doc(&file.uri).map_err(|e| e.to_string())?;
-        if fd < 0 {
-            return Err("no descriptor".into());
-        }
-        // SAFETY: the plugin detached it from its owner, so it is ours to close.
-        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
-    }
-}
-
-/// The system's picker. Blocks until the user is done; empty = dismissed.
-#[cfg(target_os = "android")]
-fn pick<R: Runtime>(app: &AppHandle<R>, folder: bool) -> Result<Vec<Doc>, String> {
-    app.pulsar_video().pick_docs(folder).map_err(|e| e.to_string())
-}
-
-/// iOS (`UIDocumentPicker`, which hands over copies) and desktop runs of this shell.
-#[cfg(not(target_os = "android"))]
-fn pick<R: Runtime>(app: &AppHandle<R>, folder: bool) -> Result<Vec<Doc>, String> {
-    use tauri_plugin_dialog::DialogExt as _;
-    let dialog = app.dialog().file();
-    #[cfg(desktop)]
-    let picked = if folder { dialog.blocking_pick_folder().map(|f| vec![f]) } else { dialog.blocking_pick_files() };
-    #[cfg(not(desktop))]
-    let picked = if folder { return Err("no_folders".into()) } else { dialog.blocking_pick_files() };
-    let paths = picked.unwrap_or_default().into_iter().filter_map(|f| f.into_path().ok());
-    Ok(paths.map(|p| outbox::Files::doc(&p)).collect())
-}
-
-/// Folders can be picked everywhere but on iOS (its picker is not wired for them).
-const FOLDERS: bool = !cfg!(target_os = "ios");
 
 fn transfers<R: Runtime>(app: &AppHandle<R>, key: Key) -> Result<(Transfers, String), String> {
     let copies = app.state::<Copies>();
@@ -423,122 +446,31 @@ pub async fn copy_pick<R: Runtime>(app: AppHandle<R>, slot: u8, folder: bool) ->
     if folder && files.peer() == Peer::Old {
         return Err("peer_too_old".into());
     }
-    let app2 = app.clone();
-    let docs = tauri::async_runtime::spawn_blocking(move || pick(&app2, folder)).await.map_err(|e| e.to_string())??;
-    if docs.is_empty() {
-        return Ok(false);
-    }
-    std::thread::Builder::new()
-        .name("copy-prepare".into())
-        .spawn(move || prepare(&app, key, peer, docs))
-        .map_err(|e| e.to_string())?;
-    Ok(true)
-}
-
-fn prepare<R: Runtime>(app: &AppHandle<R>, key: Key, peer: String, docs: Vec<Doc>) {
-    let copies = app.state::<Copies>();
-    let id = format!("prepare-{}", copies.prepared.fetch_add(1, Ordering::Relaxed));
-    let name = match &docs[..] {
-        [one] => one.name.clone(),
-        [first, ..] => format!("{} (+{})", first.name, docs.len() - 1),
-        [] => return,
-    };
-    let sizes = docs.iter().map(|d| u64::try_from(d.size).ok().filter(|_| !d.dir)).sum::<Option<u64>>();
-    let mut item = Item::new(key, blank(id.clone(), peer.clone(), true, name, State::Waiting));
-    item.preparing = true;
-    item.status.bytes_total = sizes;
-    // Show it, and keep the list the UI may ask for up to date.
-    let show = |item: &Item| {
-        if let Some(l) = copies.live.lock().unwrap().get_mut(&key).filter(|l| l.peer == peer) {
-            match l.items.iter_mut().find(|i| i.status.id == item.status.id) {
-                Some(i) => *i = item.clone(),
-                None => l.items.push(item.clone()),
-            }
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        let picked = docs::pick(&app, folder)?;
+        if picked.is_empty() {
+            return Ok(false);
         }
-        let _ = app.emit("copy-status", item);
-    };
-    show(&item);
-
-    let root = outbox_dir(app);
-    let mut told = Instant::now();
-    let staged = outbox::create(&root).map_err(Fail::from).and_then(|dir| {
-        let into = dir.join("files");
-        let mut step = |files, bytes| {
-            if told.elapsed() >= Duration::from_millis(250) {
-                told = Instant::now();
-                (item.status.files, item.status.bytes) = (files, bytes);
-                show(&item);
-                keep_awake(app, true);
-            }
-            !copies.cancelled.lock().unwrap().contains(&id)
-        };
-        let free = || transfer::free_space(&root);
-        #[cfg(target_os = "android")]
-        let tree = Picked(app.clone());
-        #[cfg(not(target_os = "android"))]
-        let tree = outbox::Files;
-        outbox::stage(&tree, docs, &into, &free, &mut step).map(|s| (dir.clone(), s)).inspect_err(|_| {
-            let _ = std::fs::remove_dir_all(&dir);
-        })
+        send(&app, key, &peer, picked).map(|_| true)
     });
-    copies.cancelled.lock().unwrap().remove(&id);
-    let ended = |mut item: Item, why| {
-        item.preparing = false;
-        item.status.state = State::Failed(why);
-        show(&item);
-        keep_awake(app, false);
-    };
-    let (dir, staged) = match staged {
-        Ok(s) => s,
-        Err(why) => {
-            log::warn!("copies: the picked files were not prepared: {why:?}");
-            return ended(
-                item,
-                match why {
-                    Fail::Cancelled => Reason::Cancelled,
-                    Fail::NoSpace => Reason::NoSpace,
-                    Fail::Disk => Reason::DiskError,
-                    Fail::Unreadable => Reason::Unreadable,
-                },
-            );
-        }
-    };
-    // The session may have been replaced meanwhile, by one with the same computer or another.
-    let Some((files, _)) = transfers(app, key).ok().filter(|(_, p)| *p == peer) else {
-        let _ = std::fs::remove_dir_all(&dir);
-        return ended(item, Reason::Disconnected);
-    };
-    let sent = {
-        let _g = copies.outbox.lock().unwrap();
-        let sent = files.send(staged.sources.into_iter().map(Source::path).collect(), "");
-        if let Err(e) = outbox::assign(&dir, &sent) {
-            log::warn!("copies: the copy will not survive a restart: {e}");
-        }
-        sent
-    };
-    let mut shown = None;
-    if let Some(l) = copies.live.lock().unwrap().get_mut(&key) {
-        l.items.retain(|i| i.status.id != id);
-        if !staged.left_out.is_empty() {
-            if !l.items.iter().any(|i| i.status.id == sent) {
-                l.items.push(Item::new(key, blank(sent.clone(), peer, true, item.status.name.clone(), State::Waiting)));
-            }
-            let i = l.items.iter_mut().find(|i| i.status.id == sent).expect("just added");
-            i.left_out = staged.left_out;
-            shown = Some(i.clone());
-        }
-    }
-    let _ = app.emit("copy-removed", Removed { role: key.0, session: key.1, id });
-    if let Some(i) = shown {
-        let _ = app.emit("copy-status", i);
-    }
+    picked.await.map_err(|e| e.to_string())?
 }
 
-#[derive(Clone, Serialize)]
-struct Removed {
-    role: Role,
-    session: u32,
-    id: String,
+/// Send what was picked to the computer `peer`. The session may have been replaced while the picker
+/// was open, by one with the same computer or another. Blocking.
+fn send<R: Runtime>(app: &AppHandle<R>, key: Key, peer: &str, picked: Vec<docs::Key>) -> Result<String, String> {
+    let (files, _) = transfers(app, key).ok().filter(|(_, p)| p == peer).ok_or("no active session")?;
+    let sources: Vec<_> = picked.iter().filter_map(|k| docs::source(app, k)).collect();
+    if sources.is_empty() {
+        return Err("unreadable".into());
+    }
+    let copies = app.state::<Copies>();
+    let _g = copies.sending.lock().unwrap();
+    let id = files.send(sources, "");
+    let mut list = sending(app);
+    list.insert(id.clone(), picked.into_iter().map(|k| k.at).collect());
+    keep_sending(app, &list);
+    Ok(id)
 }
 
 // ── Commands ─────────────────────────────────────────────────────────────────
@@ -563,6 +495,9 @@ pub enum Action {
     Pause,
     Resume,
     Cancel,
+    /// The answers when a folder exists at the target: bring it up to date, or make another one.
+    Update,
+    NewCopy,
     /// Take a finished one off the list.
     Dismiss,
 }
@@ -576,18 +511,22 @@ pub fn copy_control<R: Runtime>(
     id: String,
     action: Action,
 ) -> Result<(), String> {
-    let copies = app.state::<Copies>();
-    let mut live = copies.live.lock().unwrap();
-    let l = live.get_mut(&(role, session)).ok_or("no active session")?;
-    match (action, &l.files) {
-        (Action::Dismiss, _) => l.items.retain(|i| i.status.id != id || !i.over()),
-        (Action::Cancel, _) if l.items.iter().any(|i| i.status.id == id && i.preparing) => {
-            copies.cancelled.lock().unwrap().insert(id);
+    if let Action::Dismiss = action {
+        if let Some(l) = app.state::<Copies>().live.lock().unwrap().get_mut(&(role, session)) {
+            l.items.retain(|i| i.status.id != id || !i.over());
         }
-        (Action::Pause, Some(f)) => f.pause(&id),
-        (Action::Resume, Some(f)) => f.resume(&id),
-        (Action::Cancel, Some(f)) => f.cancel(&id),
-        (_, None) => return Err("no active session".into()),
+        return Ok(());
+    }
+    // (Not under the lock of the list: the engine reports to it.)
+    let (files, _) = transfers(&app, (role, session))?;
+    match action {
+        Action::Pause => files.pause(&id),
+        Action::Resume => files.resume(&id),
+        Action::Cancel => files.cancel(&id),
+        // `false`: it is not asked any more, and the list will say what became of it.
+        Action::Update => drop(files.answer(&id, Existing::Update)),
+        Action::NewCopy => drop(files.answer(&id, Existing::NewCopy)),
+        Action::Dismiss => {}
     }
     Ok(())
 }
@@ -601,35 +540,23 @@ pub struct CopyList {
     items: Vec<Item>,
 }
 
-/// The copies of a session, unfinished ones of earlier sessions included.
+/// The copies of a session, unfinished ones of earlier sessions included (the engine tells them when
+/// the session starts).
 ///
 /// JS: `invoke('copy_list', { role, session })`
 #[tauri::command]
 pub fn copy_list<R: Runtime>(app: AppHandle<R>, role: Role, session: u32) -> CopyList {
     let key = (role, session);
-    let stored = transfer::stored(&state_dir(&app, role));
     let copies = app.state::<Copies>();
     let live = copies.live.lock().unwrap();
     let Some(l) = live.get(&key) else {
-        return CopyList { folders: FOLDERS, old_peer: false, items: Vec::new() };
+        return CopyList { folders: docs::FOLDERS, old_peer: false, items: Vec::new() };
     };
     CopyList {
-        folders: FOLDERS,
+        folders: docs::FOLDERS,
         old_peer: l.files.as_ref().is_some_and(|f| f.peer() == Peer::Old),
-        items: with_stored(key, l, stored),
+        items: l.items.clone(),
     }
-}
-
-/// The engine says nothing about copies the user paused in an earlier session.
-fn with_stored(key: Key, l: &Live, stored: Vec<transfer::Stored>) -> Vec<Item> {
-    let mut items = l.items.clone();
-    for s in stored.into_iter().filter(|s| s.peer == l.peer && s.paused) {
-        if !items.iter().any(|i| i.status.id == s.id) {
-            let why = State::Paused(s.reason.unwrap_or(Reason::Paused));
-            items.push(Item::new(key, blank(s.id, s.peer, s.outgoing, s.name, why)));
-        }
-    }
-    items
 }
 
 /// Old computers send files as `File*` messages; everything else is not for the engine.
@@ -648,7 +575,7 @@ mod tests {
     }
 
     fn status(id: &str, state: State, bytes: u64) -> Status {
-        Status { bytes, ..blank(id.into(), "aa".into(), false, "x".into(), state) }
+        Status { id: id.into(), peer: "aa".into(), name: "x".into(), state, bytes, ..Status::default() }
     }
 
     #[test]
@@ -666,8 +593,8 @@ mod tests {
     fn what_the_app_knows_survives_a_status() {
         let mut l = live();
         l.update(KEY, status("a", State::Running, 1));
-        l.items[0].left_out = vec!["b.txt".into()];
-        assert_eq!(l.update(KEY, status("a", State::Done, 2)).item.left_out, ["b.txt"]);
+        l.items[0].location = "Download/x".into();
+        assert_eq!(l.update(KEY, status("a", State::Done, 2)).item.location, "Download/x");
     }
 
     #[test]
@@ -683,22 +610,17 @@ mod tests {
     }
 
     #[test]
-    fn paused_copies_of_earlier_sessions_are_listed_for_their_computer_only() {
+    fn the_relay_limit_of_this_session_is_told_from_that_of_an_earlier_one() {
+        let limit = || State::Paused(Reason::RelayLimit);
         let mut l = live();
-        l.update(KEY, status("here", State::Paused(Reason::Paused), 5));
-        let s = |id: &str, peer: &str, paused| transfer::Stored {
-            id: id.into(),
-            peer: peer.into(),
-            outgoing: true,
-            name: "Game".into(),
-            paused,
-            reason: paused.then_some(Reason::NoSpace),
-        };
-        let stored = vec![s("here", "aa", true), s("old", "aa", true), s("other", "bb", true), s("runs", "aa", false)];
-        let items = with_stored(KEY, &l, stored);
-        assert_eq!(items.iter().map(|i| &i.status.id[..]).collect::<Vec<_>>(), ["here", "old"]);
-        assert_eq!(items[0].status.bytes, 5);
-        assert_eq!(items[1].status.state, State::Paused(Reason::NoSpace));
+        assert!(!l.update(KEY, status("old", limit(), 1)).item.relay_spent);
+        l.update(KEY, status("new", State::Running, 1));
+        assert!(l.update(KEY, status("new", limit(), 1)).item.relay_spent);
+        assert!(l.update(KEY, status("new", limit(), 1)).item.relay_spent);
+        // "Continue" where it cannot: it waits for a moment.
+        l.update(KEY, status("old", State::Waiting, 1));
+        assert!(l.update(KEY, status("old", limit(), 1)).item.relay_spent);
+        assert!(!l.update(KEY, status("old", State::Running, 1)).item.relay_spent);
     }
 
     #[test]
@@ -706,8 +628,10 @@ mod tests {
         let v = serde_json::to_value(Item::new(KEY, status("a", State::Failed(Reason::NoSpace), 1))).unwrap();
         assert_eq!(v["role"], "client");
         assert_eq!((&v["state"], &v["reason"]), (&"failed".into(), &"no_space".into()));
-        assert_eq!((&v["preparing"], &v["bytes"]), (&false.into(), &1.into()));
+        assert_eq!((&v["relay_spent"], &v["bytes"]), (&false.into(), &1.into()));
+        assert!(v["question"].is_null());
         assert_eq!(serde_json::from_str::<Role>(r#""host""#).unwrap(), Role::Host);
+        assert!(matches!(serde_json::from_str::<Action>(r#""new_copy""#).unwrap(), Action::NewCopy));
     }
 
     #[test]
@@ -761,6 +685,16 @@ mod session_tests {
             self.0.state::<Copies>().live.lock().unwrap().get(&key)?.items.last().cloned()
         }
 
+        async fn nothing_is_sent(&self) {
+            for _ in 0..200 {
+                if sending(self.0.handle()).is_empty() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("still listed: {:?}", sending(self.0.handle()));
+        }
+
         /// Wait for a state of the latest copy.
         async fn until(&self, key: Key, what: impl Fn(&Item) -> bool) -> Item {
             for _ in 0..1500 {
@@ -772,9 +706,13 @@ mod session_tests {
             panic!("not reached: {:?}", self.item(key));
         }
 
-        fn send(&self, path: &Path) {
+        fn send(&self, path: &Path) -> String {
             let peer = self.0.state::<Copies>().live.lock().unwrap()[&CLIENT].peer.clone();
-            prepare(self.0.handle(), CLIENT, peer, vec![outbox::Files::doc(path)]);
+            send(self.0.handle(), CLIENT, &peer, vec![docs::key(path)]).unwrap()
+        }
+
+        fn act(&self, id: &str, action: Action) {
+            copy_control(self.0.handle().clone(), Role::Client, 0, id.into(), action).unwrap();
         }
     }
 
@@ -800,6 +738,17 @@ mod session_tests {
 
         /// A session, run as client.rs and host.rs do. Abort the tasks to end it.
         async fn connect(&self, phone: &Phone, view_only: &Arc<AtomicBool>) -> Vec<tokio::task::JoinHandle<()>> {
+            self.connect_to(phone, view_only, None).await
+        }
+
+        /// `computer`: what is viewed is not this phone too, but a computer with this folder: it shows
+        /// it, saves there, and lets it be updated.
+        async fn connect_to(
+            &self,
+            phone: &Phone,
+            view_only: &Arc<AtomicBool>,
+            computer: Option<PathBuf>,
+        ) -> Vec<tokio::task::JoinHandle<()>> {
             let app = phone.0.handle();
             let mut c = self.client.connect_direct(self.host.local_addr().unwrap(), None).await.unwrap();
             let mut h = self.host.next_incoming().await.unwrap();
@@ -809,10 +758,18 @@ mod session_tests {
                 accept(&mut h).await.unwrap();
             };
             let _ = tokio::join!(ask, answer);
-            let data = DataHandlers {
-                transfers: Some(host_up(app, HOST.1, &h, view_only.clone()).await),
-                ..Default::default()
+            let transfers = match computer {
+                None => host_up(app, HOST.1, &h, view_only.clone()).await,
+                Some(dir) => {
+                    let mut config = Config::new(dir.join("state"));
+                    let (saved, shown) = (dir.join("saved"), dir.clone());
+                    config.accept = Arc::new(move |o| Ok(o.target_or(&saved)));
+                    config.resolve = Arc::new(move |p| Some(transfer::Source::path(shown.join(p))));
+                    config.overwrite = Some(Arc::new(|_| true));
+                    Transfers::start(&h, config).await
+                }
             };
+            let data = DataHandlers { transfers: Some(transfers), ..Default::default() };
             let files = client_up(app, 0, &c).await;
             vec![
                 tokio::spawn(serve_with(h, Vec::new, |_| {}, |_, _| {}, |_| {}, data)),
@@ -852,14 +809,9 @@ mod session_tests {
         assert!(big == std::fs::read(from.join("data/big.pak")).unwrap());
         assert_eq!(std::fs::read(phone.received("Game/readme.txt")).unwrap(), b"hello");
         assert!(phone.received("Game/data/empty").is_dir());
-        // The prepared copy goes, the picked files stay.
-        for _ in 0..200 {
-            if outbox::all(&outbox_dir(phone.0.handle())).is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(outbox::all(&outbox_dir(phone.0.handle())).is_empty());
+        // Nothing is copied on the way, and the list of what is sent is empty again.
+        phone.nothing_is_sent().await;
+        assert!(!phone.0.path().app_cache_dir().unwrap().join("to-send").exists());
         assert!(from.join("readme.txt").exists());
         tasks.iter().for_each(|t| t.abort());
     }
@@ -888,7 +840,7 @@ mod session_tests {
         let tasks = pair.connect(&phone, &view_only).await;
         let from = game(&phone.dir().join("src"), 100 << 20);
         phone.send(&from);
-        let first = phone.until(CLIENT, |i| !i.preparing && i.status.bytes > 20 << 20).await;
+        let first = phone.until(CLIENT, |i| i.status.bytes > 20 << 20).await;
         tasks.iter().for_each(|t| t.abort());
         down(phone.0.handle(), Role::Client, 0);
         down(phone.0.handle(), Role::Host, HOST.1);
@@ -924,5 +876,187 @@ mod session_tests {
         let parts = std::fs::read_dir(phone.dir().join("Pulsar Received")).unwrap();
         let left: Vec<_> = parts.flatten().map(|e| e.file_name()).filter(|n| n.to_string_lossy().starts_with('.')).collect();
         assert!(left.is_empty(), "{left:?}");
+    }
+    fn asks(i: &Item) -> bool {
+        i.status.question.as_ref().is_some_and(|q| q.answer_here && q.folders == ["Game"])
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_folder_that_exists_over_there_is_asked_about() {
+        let (phone, pair) = (Phone::new("ask"), Pair::new().await);
+        let computer = phone.dir().join("computer");
+        let tasks = pair.connect_to(&phone, &Arc::default(), Some(computer.clone())).await;
+        let there = game(&computer.join("saved"), 1000);
+        std::fs::write(there.join("readme.txt"), "a newer save over there").unwrap();
+        std::fs::write(there.join("only there"), "x").unwrap();
+        let from = game(&phone.dir().join("src"), 1000);
+
+        // Nothing happens until there is an answer, and "cancel" is one.
+        let id = phone.send(&from);
+        phone.until(CLIENT, asks).await;
+        phone.act(&id, Action::Cancel);
+        phone.until(CLIENT, |i| i.status.state == State::Failed(Reason::Cancelled)).await;
+        assert_eq!(std::fs::read(there.join("readme.txt")).unwrap(), b"a newer save over there");
+
+        let id = phone.send(&from);
+        phone.until(CLIENT, |i| i.status.id == id && asks(i)).await;
+        phone.act(&id, Action::NewCopy);
+        phone.until(CLIENT, |i| i.status.id == id && i.status.state == State::Done).await;
+        assert_eq!(std::fs::read(there.join("readme.txt")).unwrap(), b"a newer save over there");
+        assert_eq!(std::fs::read(computer.join("saved/Game (1)/readme.txt")).unwrap(), b"hello");
+
+        let id = phone.send(&from);
+        phone.until(CLIENT, |i| i.status.id == id && asks(i)).await;
+        phone.act(&id, Action::Update);
+        phone.until(CLIENT, |i| i.status.id == id && i.status.state == State::Done).await;
+        assert_eq!(std::fs::read(there.join("readme.txt")).unwrap(), b"hello");
+        assert!(there.join("only there").exists());
+        phone.nothing_is_sent().await;
+        tasks.iter().for_each(|t| t.abort());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_folder_that_exists_here_is_asked_about_when_it_is_fetched() {
+        let (phone, pair) = (Phone::new("fetch"), Pair::new().await);
+        let computer = phone.dir().join("computer");
+        let tasks = pair.connect_to(&phone, &Arc::default(), Some(computer.clone())).await;
+        game(&computer, 1000);
+        let here = game(&phone.dir().join("Pulsar Received"), 1000);
+        std::fs::write(here.join("readme.txt"), "older").unwrap();
+        // Same size: without this both may have the very same time, and so count as the same file.
+        let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+        let file = std::fs::File::options().write(true).open(here.join("readme.txt")).unwrap();
+        file.set_modified(hour_ago).unwrap();
+        let app = phone.0.handle().clone();
+        let id = copy_fetch(app, 0, "Game".into(), true).await.unwrap();
+        phone.until(CLIENT, asks).await;
+        assert_eq!(std::fs::read(here.join("readme.txt")).unwrap(), b"older");
+        phone.act(&id, Action::Update);
+        phone.until(CLIENT, |i| i.status.state == State::Done).await;
+        assert_eq!(std::fs::read(here.join("readme.txt")).unwrap(), b"hello");
+        assert!(!phone.received("Game (1)").exists());
+        tasks.iter().for_each(|t| t.abort());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_guest_gets_a_new_copy_and_changes_nothing_on_the_phone() {
+        let (phone, pair) = (Phone::new("guest"), Pair::new().await);
+        let tasks = pair.connect(&phone, &Arc::default()).await;
+        let from = game(&phone.dir().join("src"), 1000);
+        game(&phone.dir().join("Pulsar Received"), 1000);
+        std::fs::write(phone.received("Game/readme.txt"), "mine").unwrap();
+        let id = phone.send(&from);
+        let done = phone.until(CLIENT, |i| i.status.id == id && i.over()).await;
+        assert_eq!(done.status.state, State::Done);
+        assert_eq!(std::fs::read(phone.received("Game/readme.txt")).unwrap(), b"mine");
+        assert_eq!(std::fs::read(phone.received("Game (1)/readme.txt")).unwrap(), b"hello");
+        tasks.iter().for_each(|t| t.abort());
+    }
+
+    /// The app's state in a new app: to the engine that is a restart, as it knows what it was given
+    /// to send by the state folder.
+    fn restarted(old: &Phone, name: &str) -> Phone {
+        let new = Phone::new(name);
+        let (from, to) = (old.dir().join("transfers"), new.dir().join("transfers"));
+        std::fs::create_dir_all(to.join("client")).unwrap();
+        std::fs::copy(from.join("sending.json"), to.join("sending.json")).unwrap();
+        for e in std::fs::read_dir(from.join("client")).unwrap().flatten() {
+            std::fs::copy(e.path(), to.join("client").join(e.file_name())).unwrap();
+        }
+        new
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn after_a_restart_the_picked_files_are_found_again_or_said_to_be_lost() {
+        let (phone, pair) = (Phone::new("before"), Pair::new().await);
+        let computer = phone.dir().join("computer");
+        let tasks = pair.connect_to(&phone, &Arc::default(), Some(computer.clone())).await;
+        let from = game(&phone.dir().join("src"), 100 << 20);
+        let id = phone.send(&from);
+        phone.until(CLIENT, |i| i.status.bytes > 20 << 20).await;
+        tasks.iter().for_each(|t| t.abort());
+        down(phone.0.handle(), Role::Client, 0);
+        assert!(!computer.join("saved/Game/data/big.pak").exists(), "too fast to interrupt");
+
+        // The right to read them is gone.
+        let hidden = phone.dir().join("elsewhere");
+        std::fs::rename(&from, &hidden).unwrap();
+        let second = restarted(&phone, "second");
+        let tasks = pair.connect_to(&second, &Arc::default(), Some(computer.clone())).await;
+        let lost = second.until(CLIENT, |i| i.status.state == State::Paused(Reason::SourceLost)).await;
+        assert_eq!(lost.status.id, id);
+        tasks.iter().for_each(|t| t.abort());
+        down(second.0.handle(), Role::Client, 0);
+
+        // And back.
+        std::fs::rename(&hidden, &from).unwrap();
+        let third = restarted(&second, "third");
+        let tasks = pair.connect_to(&third, &Arc::default(), Some(computer.clone())).await;
+        let on = third.until(CLIENT, |i| i.status.state == State::Running && i.status.bytes > 0).await;
+        assert_eq!(on.status.id, id);
+        assert!(on.status.bytes >= 4 << 20, "started over: {}", on.status.bytes);
+        third.until(CLIENT, |i| i.status.state == State::Done).await;
+        let big = std::fs::read(computer.join("saved/Game/data/big.pak")).unwrap();
+        assert!(big == std::fs::read(from.join("data/big.pak")).unwrap());
+        third.nothing_is_sent().await;
+        tasks.iter().for_each(|t| t.abort());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn files_that_go_away_during_a_copy_are_said_to_be_lost() {
+        let (phone, pair) = (Phone::new("gone"), Pair::new().await);
+        let computer = phone.dir().join("computer");
+        let view_only = Arc::new(AtomicBool::new(false));
+        let tasks = pair.connect_to(&phone, &view_only, Some(computer)).await;
+        let from = game(&phone.dir().join("src"), 100 << 20);
+        let id = phone.send(&from);
+        phone.until(CLIENT, |i| i.status.bytes > 5 << 20).await;
+        phone.act(&id, Action::Pause);
+        phone.until(CLIENT, |i| i.status.state == State::Paused(Reason::Paused)).await;
+        std::fs::rename(&from, phone.dir().join("elsewhere")).unwrap();
+        // The engine tells "paused" a few milliseconds before it takes a "resume".
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        phone.act(&id, Action::Resume);
+        phone.until(CLIENT, |i| i.status.state == State::Paused(Reason::SourceLost)).await;
+        tasks.iter().for_each(|t| t.abort());
+    }
+
+    /// A provider that answers with a pipe, and knows neither the size nor the time.
+    #[cfg(unix)]
+    struct Pipe(Arc<Vec<u8>>);
+
+    #[cfg(unix)]
+    impl docs::Provider for Pipe {
+        fn describe(&self, uri: &str) -> std::io::Result<tauri_plugin_pulsar_video::Doc> {
+            Ok(tauri_plugin_pulsar_video::Doc { uri: uri.into(), size: -1, ..Default::default() })
+        }
+
+        fn list(&self, _: &str) -> std::io::Result<Vec<tauri_plugin_pulsar_video::Doc>> {
+            Ok(Vec::new())
+        }
+
+        fn open(&self, _: &str) -> std::io::Result<std::fs::File> {
+            let (from, mut to) = std::io::pipe()?;
+            let bytes = self.0.clone();
+            std::thread::spawn(move || std::io::Write::write_all(&mut to, &bytes));
+            Ok(std::os::fd::OwnedFd::from(from).into())
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_that_is_only_a_pipe_arrives_whole() {
+        let (phone, pair) = (Phone::new("pipe"), Pair::new().await);
+        let tasks = pair.connect(&phone, &Arc::default()).await;
+        let bytes: Arc<Vec<u8>> = Arc::new((0..11 << 20).map(|i| (i / 7) as u8).collect());
+        let temp = phone.dir().join("to-send");
+        let tree = docs::DocTree::new(Box::new(Pipe(bytes.clone())), "cloud:1".into(), temp.clone());
+        let (files, _) = transfers(phone.0.handle(), CLIENT).unwrap();
+        files.send(vec![transfer::Source::tree("cloud.bin", Arc::new(tree))], "");
+        phone.until(CLIENT, |i| i.status.state == State::Done).await;
+        phone.until(HOST, |i| i.status.state == State::Done).await;
+        assert!(std::fs::read(phone.received("cloud.bin")).unwrap() == *bytes);
+        assert_eq!(std::fs::read_dir(temp).unwrap().count(), 0);
+        tasks.iter().for_each(|t| t.abort());
     }
 }

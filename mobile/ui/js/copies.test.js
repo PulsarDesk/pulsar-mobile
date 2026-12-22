@@ -6,7 +6,7 @@ import tr from './i18n/tr.js';
 import zh from './i18n/zh.js';
 
 globalThis.window ??= {};
-const { actionsFor, copyText, fmtSize, leftOutText, notice, percent, reasonText } = await import('./copies.js');
+const { actionsFor, copyText, fmtSize, leftOutText, notice, percent, questionText, reasonText } = await import('./copies.js');
 
 const t = (key, vars = {}) => {
 	if (!(key in en)) throw new Error('no text: ' + key);
@@ -16,17 +16,18 @@ const GB = 1024 ** 3;
 const copy = {
 	role: 'client', session: 0, id: 'a', name: 'Portal', outgoing: false, state: 'running', files: 120, files_total: 4000,
 	bytes: GB, bytes_total: 4 * GB, bytes_per_s: 35 * 1024 * 1024, problems: [], problem_count: 0, links: 0,
-	confirmed: true, preparing: false, uri: '', mime: '', location: '', left_out: [],
+	confirmed: true, question: null, relay_spent: false, uri: '', mime: '', location: '',
 };
 // pulsar-core `transfer::Reason`.
 const REASONS = ['cancelled', 'paused', 'disconnected', 'no_control', 'no_space', 'refused', 'busy', 'disk_error', 'not_found',
-	'corrupt', 'peer_too_old', 'incomplete', 'protocol', 'unreadable', 'changed', 'bad_name', 'other'];
+	'corrupt', 'peer_too_old', 'incomplete', 'protocol', 'unreadable', 'changed', 'bad_name',
+	'read_only', 'no_folder', 'no_drive', 'relay_limit', 'source_lost', 'other'];
 
 describe('a copy in words', () => {
 	it('says how far it is', () => {
 		expect(copyText(copy, t)).toBe('25% · 1.0 GB of 4.0 GB · 120 of 4000 files · 35.0 MB/s');
 		expect(copyText({ ...copy, bytes_total: null, files_total: null }, t)).toBe('1.0 GB · 35.0 MB/s');
-		expect(copyText({ ...copy, preparing: true, state: 'waiting' }, t)).toBe('Preparing… · 25%');
+		expect(copyText({ ...copy, state: 'waiting' }, t)).toBe('Waiting…');
 	});
 
 	it('is at 100 % only when it is over', () => {
@@ -54,16 +55,16 @@ describe('a copy in words', () => {
 		const full = { ...copy, state: 'paused', reason: 'no_space' };
 		expect(reasonText(full, t)).toContain('this phone');
 		expect(reasonText({ ...full, outgoing: true }, t)).toContain('other device');
-		expect(reasonText({ ...full, outgoing: true, id: 'prepare-1' }, t)).toContain('this phone');
 		const control = { ...copy, state: 'paused', reason: 'no_control' };
 		expect(reasonText({ ...control, role: 'host' }, t)).not.toBe(reasonText(control, t));
 	});
 
 	it('names files that were left out', () => {
 		expect(leftOutText(copy, t)).toBe('');
-		const c = { ...copy, left_out: ['x'], problems: [{ path: 'a/b' }, { path: 'c' }, { path: 'd' }], problem_count: 70, links: 2 };
+		const problems = [{ path: 'x', obstacle: 'in_use' }, { path: 'a/b', obstacle: 'from_later' }, { path: 'c' }, { path: 'd' }];
+		const c = { ...copy, problems, problem_count: 71, links: 2 };
 		expect(leftOutText(c, t)).toContain('71');
-		expect(leftOutText(c, t)).toContain('x, a/b, c, …');
+		expect(leftOutText(c, t)).toContain('x (in use), a/b, c, …');
 		expect(leftOutText(c, t)).toContain('2');
 	});
 
@@ -77,7 +78,7 @@ describe('a copy in words', () => {
 describe('what can be done', () => {
 	it('fits the state', () => {
 		expect(actionsFor(copy)).toEqual(['pause', 'cancel']);
-		expect(actionsFor({ ...copy, state: 'waiting', preparing: true })).toEqual(['cancel']);
+		expect(actionsFor({ ...copy, state: 'waiting' })).toEqual(['pause', 'cancel']);
 		expect(actionsFor({ ...copy, state: 'paused', reason: 'no_space' })).toEqual(['resume', 'cancel']);
 		expect(actionsFor({ ...copy, state: 'paused', reason: 'disconnected' })).toEqual(['cancel']);
 		expect(actionsFor({ ...copy, state: 'failed', reason: 'refused' })).toEqual(['dismiss']);
@@ -85,6 +86,42 @@ describe('what can be done', () => {
 		expect(actionsFor(done)).toEqual(['open', 'share', 'dismiss']);
 		expect(actionsFor({ ...done, mime: 'vnd.android.document/directory' })).toEqual(['open', 'dismiss']);
 		expect(actionsFor({ ...done, uri: '' })).toEqual(['dismiss']);
+	});
+});
+
+describe('a folder that exists at the target', () => {
+	const ask = { ...copy, state: 'waiting', outgoing: true, question: { folders: ['Portal'], answer_here: true } };
+
+	it('is asked about with three answers', () => {
+		expect(actionsFor(ask)).toEqual(['update', 'new_copy', 'cancel']);
+		expect(copyText(ask, t)).toBe('');
+		expect(questionText(ask, t)).toContain('“Portal” already exists on the other device.');
+		expect(questionText({ ...ask, outgoing: false }, t)).toContain('on this phone');
+		expect(notice(ask, t)).toContain('Portal');
+	});
+
+	it('says what updating does', () => {
+		const text = questionText(ask, t);
+		for (const word of ['differs', 'newer', 'game save', 'deletes nothing']) expect(text).toContain(word);
+	});
+
+	it('is not asked twice, and not where nobody can answer', () => {
+		const there = { ...ask, question: { folders: ['Portal'], answer_here: false } };
+		expect(questionText(there, t)).toBe('');
+		expect(actionsFor(there)).toEqual(['pause', 'cancel']);
+		expect(copyText(there, t)).toBe(en['m.copy.waitingAnswer']);
+		expect(questionText({ ...ask, state: 'running' }, t)).toBe('');
+	});
+});
+
+describe("the relay's data limit", () => {
+	const limit = { ...copy, state: 'paused', reason: 'relay_limit' };
+
+	it('goes on in a new connection only, and only when the user says so', () => {
+		expect(actionsFor({ ...limit, relay_spent: true })).toEqual(['cancel']);
+		expect(reasonText({ ...limit, relay_spent: true }, t)).toContain('Connect again');
+		expect(actionsFor(limit)).toEqual(['resume', 'cancel']);
+		expect(reasonText(limit, t)).toContain('continue now');
 	});
 });
 

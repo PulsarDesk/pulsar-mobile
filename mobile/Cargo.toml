@@ -25,8 +25,6 @@ tauri-build = { version = "2", features = [] }
 serde_json = "1"
 tauri = { version = "2", features = [] }
 tauri-plugin-pulsar-video = { path = "../crates/tauri-plugin-pulsar-video" }
-# The system document picker on iOS (copies.rs); Android uses the video plugin's own.
-tauri-plugin-dialog = "2"
 # M4: transport (P2P→relay) + crypto + service protocol. Compiles for android
 # (host-injection deps are cfg(target_os="linux"), which android is not).
 pulsar-core.workspace = true
@@ -48,3 +46,14 @@ tauri = { version = "2", features = ["test"] }
 # Route log records (incl. the client read-loop counters) to Android logcat.
 [target.'cfg(target_os = "android")'.dependencies]
 android_logger = "0.15"
+
+# The document picker and bookmarks (docs_ios.rs).
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSError", "NSObject", "NSString", "NSURL"] }
+objc2-ui-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-uniform-type-identifiers", "UIDocumentPickerViewController", "UIResponder", "UIViewController"] }
+objc2-uniform-type-identifiers = { version = "0.3", default-features = false, features = ["std", "UTCoreTypes", "UTType"] }
+
+# Picks files to send in a run on a desktop (docs.rs); a phone has its own way.
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-dialog = "2"

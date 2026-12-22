@@ -15,6 +15,9 @@ mod config;
 mod copies;
 mod datachan;
 mod decode_caps;
+mod docs;
+#[cfg(target_os = "ios")]
+mod docs_ios;
 mod ds5;
 #[cfg(target_os = "android")]
 mod ds5_usb;
@@ -24,7 +27,6 @@ mod identity;
 mod mobile_link;
 mod input_cmds;
 mod net;
-mod outbox;
 mod pad_feed;
 mod relay_cmds;
 mod rtp;
@@ -46,8 +48,8 @@ pub fn run() {
     );
 
     let builder = tauri::Builder::default();
-    // iOS picks files to send through it; Android has its own picker (plugin `pickDocs`).
-    #[cfg(not(target_os = "android"))]
+    // Picks files to send on a desktop; Android and iOS have their own way (docs.rs).
+    #[cfg(desktop)]
     let builder = builder.plugin(tauri_plugin_dialog::init());
     builder
         // Native video surface under the (transparent) webview — Android/iOS.

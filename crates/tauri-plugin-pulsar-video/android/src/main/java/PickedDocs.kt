@@ -2,7 +2,9 @@ package dev.pulsar.video
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Process
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import android.provider.OpenableColumns
@@ -11,7 +13,11 @@ import app.tauri.plugin.JSObject
 
 /**
  * Files and folders the user picks to send, through the system's document picker (no storage
- * permission). Rust reads them: [list] describes a folder level, [open] hands over a descriptor.
+ * permission). Rust reads them where they are (`docs.rs`): [describe] says what a document is now,
+ * [list] describes a folder level, [open] hands over a descriptor.
+ *
+ * What the picker returns may be read until the app ends. [keep] makes that last over a restart, so
+ * an unfinished copy can go on, and gives back what no copy needs any more.
  */
 object PickedDocs {
     fun pickIntent(folder: Boolean): Intent {
@@ -24,7 +30,10 @@ object PickedDocs {
                 .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
         }
         // The user is not leaving the session: no picture-in-picture.
-        return i.addFlags(Intent.FLAG_ACTIVITY_NO_USER_ACTION)
+        return i.addFlags(
+            Intent.FLAG_ACTIVITY_NO_USER_ACTION or
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+        )
     }
 
     /** What the picker returned. */
@@ -33,37 +42,79 @@ object PickedDocs {
         if (folder) {
             val tree = data.data ?: return out
             val root = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
-            out.put(describe(ctx, root, true))
+            out.put(picked(ctx, root, true))
             return out
         }
         val clip = data.clipData
         if (clip != null) {
-            for (i in 0 until clip.itemCount) clip.getItemAt(i).uri?.let { out.put(describe(ctx, it, false)) }
+            for (i in 0 until clip.itemCount) clip.getItemAt(i).uri?.let { out.put(picked(ctx, it, false)) }
         } else {
-            data.data?.let { out.put(describe(ctx, it, false)) }
+            data.data?.let { out.put(picked(ctx, it, false)) }
         }
         return out
     }
 
-    private fun describe(ctx: Context, uri: Uri, dir: Boolean): JSObject {
-        var name = ""
-        var size = -1L
-        var time = 0L
+    /** One that says nothing about itself is still offered: the copy will name what is wrong. */
+    private fun picked(ctx: Context, uri: Uri, dir: Boolean): JSObject =
         try {
-            // All columns: a provider may refuse to be asked for one it does not have.
-            ctx.contentResolver.query(uri, null, null, null, null)?.use { c ->
-                if (c.moveToFirst()) {
-                    val n = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    val s = c.getColumnIndex(OpenableColumns.SIZE)
-                    val t = c.getColumnIndex(Document.COLUMN_LAST_MODIFIED)
-                    if (n >= 0) name = c.getString(n) ?: ""
-                    if (s >= 0 && !c.isNull(s)) size = c.getLong(s)
-                    if (t >= 0 && !c.isNull(t)) time = c.getLong(t)
-                }
+            describe(ctx, uri)
+        } catch (_: Exception) {
+            doc(uri, lastName(uri), dir, -1L, 0L)
+        }
+
+    private fun lastName(uri: Uri) = uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':') ?: ""
+
+    /** What a document is now. Throws when it is gone or may not be read. */
+    fun describe(ctx: Context, uri: Uri): JSObject {
+        // All columns: a provider may refuse to be asked for one it does not have.
+        val c = ctx.contentResolver.query(uri, null, null, null, null)
+            ?: throw IllegalStateException("the document could not be read")
+        c.use {
+            if (!c.moveToFirst()) throw java.io.FileNotFoundException("the document is not there")
+            fun long(column: String, unknown: Long): Long {
+                val i = c.getColumnIndex(column)
+                return if (i < 0 || c.isNull(i)) unknown else c.getLong(i)
             }
-        } catch (_: Exception) {}
-        if (name.isEmpty()) name = uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':') ?: ""
-        return doc(uri, name, dir, size, time)
+            fun text(column: String) = c.getColumnIndex(column).let { if (it < 0) null else c.getString(it) }
+            return doc(
+                uri, text(OpenableColumns.DISPLAY_NAME)?.ifEmpty { null } ?: lastName(uri),
+                text(Document.COLUMN_MIME_TYPE) == Document.MIME_TYPE_DIR,
+                long(OpenableColumns.SIZE, -1L), long(Document.COLUMN_LAST_MODIFIED, 0L)
+            )
+        }
+    }
+
+    /**
+     * Keep the right to read [uris] over a restart, where the provider allows it, and return those
+     * the app may read now. [only]: all other kept rights are given back; the system keeps 128 or 512
+     * for an app, and drops the oldest.
+     */
+    fun keep(ctx: Context, uris: List<String>, only: Boolean): JSArray {
+        val resolver = ctx.contentResolver
+        val read = Intent.FLAG_GRANT_READ_URI_PERMISSION
+        val kept = resolver.persistedUriPermissions.filter { it.isReadPermission }.map { it.uri }.toSet()
+        val wanted = uris.map { granted(Uri.parse(it)) }.toSet()
+        for (u in wanted - kept) {
+            // Not every provider offers it: such a document can be read until the app ends.
+            try { resolver.takePersistableUriPermission(u, read) } catch (_: SecurityException) {}
+        }
+        if (only) {
+            for (u in kept - wanted) {
+                try { resolver.releasePersistableUriPermission(u, read) } catch (_: SecurityException) {}
+            }
+        }
+        val out = JSArray()
+        for (u in uris) {
+            val r = ctx.checkUriPermission(Uri.parse(u), Process.myPid(), Process.myUid(), read)
+            if (r == PackageManager.PERMISSION_GRANTED) out.put(u)
+        }
+        return out
+    }
+
+    /** The address a right was given for: of a folder that is its tree, not the document in it. */
+    private fun granted(uri: Uri): Uri {
+        val p = uri.pathSegments
+        return if (p.size >= 2 && p[0] == "tree") DocumentsContract.buildTreeDocumentUri(uri.authority, p[1]) else uri
     }
 
     /** The entries of a folder below a picked one. Throws when it cannot be read. */

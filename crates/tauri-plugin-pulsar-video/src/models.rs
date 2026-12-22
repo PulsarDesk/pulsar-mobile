@@ -176,6 +176,13 @@ pub(crate) struct Docs {
 }
 
 #[cfg_attr(desktop, allow(dead_code))]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct Uris {
+  pub uris: Vec<String>,
+}
+
+#[cfg_attr(desktop, allow(dead_code))]
 #[derive(Debug, Deserialize)]
 pub(crate) struct DocFd {
   pub fd: i32,
@@ -199,8 +206,6 @@ pub struct PublishedFile {
   pub uri: String,
   pub location: String,
   pub mime: String,
-  /// It was copied there: the file it was copied from is not needed any more.
-  pub copied: bool,
   pub error: String,
 }
 

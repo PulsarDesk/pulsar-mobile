@@ -163,8 +163,15 @@ class ClipWriteArgs {
 
 /** A received file or folder, as Rust saved it. */
 @InvokeArg
-class PathArgs {
-    var path: String = ""
+class ReceivedArgs {
+    var paths: List<String> = emptyList()
+    var name: String = ""
+}
+
+@InvokeArg
+class KeepArgs {
+    var uris: List<String> = emptyList()
+    var only: Boolean = false
 }
 
 @InvokeArg
@@ -1715,20 +1722,19 @@ class PulsarVideoPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     /**
-     * A file or folder from a peer is complete: where it is for the user, and the "received"
-     * notification with Open / Share (see [ReceivedFiles]). On its own thread: it may copy.
+     * What a peer sent is complete, one or more files and folders: where it is for the user, and one
+     * "received" notification with Open / Share (see [ReceivedFiles]). On its own thread: it may copy.
      */
     @Command
     fun finishReceived(invoke: Invoke) {
-        val a = invoke.parseArgs(PathArgs::class.java)
+        val a = invoke.parseArgs(ReceivedArgs::class.java)
         Thread {
             val r = JSObject()
             try {
-                val src = File(a.path)
-                val res = ReceivedFiles.finish(activity, src)
-                ReceivedFiles.notifyReceived(activity, res, src.name)
+                val res = ReceivedFiles.finish(activity, a.paths.map { File(it) })
+                ReceivedFiles.notifyReceived(activity, res, a.name)
                 r.put("ok", true); r.put("uri", res.uri.toString())
-                r.put("location", res.location); r.put("mime", res.mime); r.put("copied", res.copied)
+                r.put("location", res.location); r.put("mime", res.mime)
             } catch (e: Exception) {
                 Log.w(TAG, "finishReceived failed: ${e.message}")
                 r.put("ok", false); r.put("error", e.message ?: e.toString())
@@ -1761,6 +1767,21 @@ class PulsarVideoPlugin(private val activity: Activity) : Plugin(activity) {
     private fun resolvePicked(invoke: Invoke, result: ActivityResult, folder: Boolean) {
         val data = result.data?.takeIf { result.resultCode == Activity.RESULT_OK }
         docsThread(invoke) { it.put("docs", if (data == null) JSArray() else PickedDocs.picked(activity, data, folder)) }
+    }
+
+    @Command
+    fun describeDoc(invoke: Invoke) {
+        val uri = Uri.parse(invoke.parseArgs(UriArgs::class.java).uri)
+        docsThread(invoke) { r ->
+            val d = PickedDocs.describe(activity, uri)
+            for (k in d.keys()) r.put(k, d.get(k))
+        }
+    }
+
+    @Command
+    fun keepDocs(invoke: Invoke) {
+        val a = invoke.parseArgs(KeepArgs::class.java)
+        docsThread(invoke) { it.put("uris", PickedDocs.keep(activity, a.uris, a.only)) }
     }
 
     @Command

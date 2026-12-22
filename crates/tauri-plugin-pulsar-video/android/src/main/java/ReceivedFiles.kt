@@ -34,7 +34,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * there: always on Android 11+ (an app may create files in Download by path), before that with
  * WRITE_EXTERNAL_STORAGE (and requestLegacyExternalStorage on Android 10). So a large copy needs
  * its space once. Rust tries the folder out (`copies.rs`); where it cannot write, it uses the
- * app's external files dir, and [finish] copies a single file from there to Downloads through
+ * app's external files dir, and [finish] moves a single file from there to Downloads through
  * MediaStore on Android 10+.
  *
  * Other apps read them through the plugin's FileProvider (res/xml/pulsar_updates.xml).
@@ -48,8 +48,7 @@ object ReceivedFiles {
     /** Notification ids for received files: 100, 101, ... (distinct from 2, 7 and 8). */
     private val nextNotifId = AtomicInteger(100)
 
-    /** [copied]: the file was copied to Downloads, the one it came from can go. */
-    class Result(val uri: Uri, val location: String, val mime: String, val copied: Boolean = false)
+    class Result(val uri: Uri, val location: String, val mime: String)
 
     fun mimeOf(name: String): String {
         val ext = name.substringAfterLast('.', "").lowercase()
@@ -75,27 +74,36 @@ object ReceivedFiles {
         }
     }
 
-    /** A received file or folder is complete: how to show, open and share it. Blocking. */
-    fun finish(ctx: Context, src: File): Result {
+    /**
+     * What one copy brought is complete: how to show, open and share it. Of several files and folders
+     * that is the folder they are in. Blocking.
+     */
+    fun finish(ctx: Context, all: List<File>): Result {
+        val done = all.map { finish(ctx, it) }
+        if (done.size == 1) return done[0]
+        val into = done.first().location.substringBeforeLast('/')
+        val dir = if (into.startsWith("/")) File(into) else publicDir()
+        return Result(folderUri(dir), into, DocumentsContract.Document.MIME_TYPE_DIR)
+    }
+
+    private fun folderUri(dir: File): Uri {
+        @Suppress("DEPRECATION")
+        val root = Environment.getExternalStorageDirectory().path + "/"
+        if (!dir.path.startsWith(root)) return Uri.EMPTY
+        return DocumentsContract.buildDocumentUri(STORAGE_DOCS, "primary:" + dir.path.removePrefix(root))
+    }
+
+    private fun finish(ctx: Context, src: File): Result {
         val public = src.path.startsWith(publicDir().path + "/")
         val shown = if (public) {
             Environment.DIRECTORY_DOWNLOADS + "/" + SUBDIR + "/" + src.name
         } else {
             src.path
         }
-        if (src.isDirectory) {
-            @Suppress("DEPRECATION")
-            val root = Environment.getExternalStorageDirectory().path + "/"
-            val uri = if (src.path.startsWith(root)) {
-                DocumentsContract.buildDocumentUri(STORAGE_DOCS, "primary:" + src.path.removePrefix(root))
-            } else {
-                Uri.EMPTY
-            }
-            return Result(uri, shown, DocumentsContract.Document.MIME_TYPE_DIR)
-        }
+        if (src.isDirectory) return Result(folderUri(src), shown, DocumentsContract.Document.MIME_TYPE_DIR)
         val mime = mimeOf(src.name)
         if (!public && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            return publishMediaStore(ctx, src, src.name, mime)
+            return publishMediaStore(ctx, src, src.name, mime).also { src.delete() }
         }
         try { MediaScannerConnection.scanFile(ctx, arrayOf(src.path), arrayOf(mime), null) } catch (_: Exception) {}
         return Result(FileProvider.getUriForFile(ctx, ctx.packageName + ".updates", src), shown, mime)
@@ -129,7 +137,7 @@ object ReceivedFiles {
                 if (c.moveToFirst()) c.getString(0)?.let { finalName = it }
             }
         } catch (_: Exception) {}
-        return Result(uri, Environment.DIRECTORY_DOWNLOADS + "/" + SUBDIR + "/" + finalName, mime, true)
+        return Result(uri, Environment.DIRECTORY_DOWNLOADS + "/" + SUBDIR + "/" + finalName, mime)
     }
 
     private fun isFolder(mime: String) = mime == DocumentsContract.Document.MIME_TYPE_DIR

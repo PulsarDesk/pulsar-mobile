@@ -138,6 +138,7 @@ async function _send(folder) {
 		console.error('[files] copy_pick error:', err);
 		const text = String(err).includes('no_app') ? t('m.copy.noPicker')
 			: String(err).includes('peer_too_old') ? t('m.copy.why.peer_too_old')
+			: String(err).includes('unreadable') ? t('m.copy.why.unreadable')
 			: t('m.error');
 		_showToast(text, 'warn');
 	}

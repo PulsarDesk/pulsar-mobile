@@ -149,7 +149,7 @@ impl<R: Runtime> PulsarVideo<R> {
   pub fn received_dirs(&self) -> crate::Result<ReceivedDirs> {
     Ok(ReceivedDirs::default())
   }
-  pub fn finish_received(&self, _path: &str) -> crate::Result<PublishedFile> {
+  pub fn finish_received(&self, _paths: &[std::path::PathBuf], _name: &str) -> crate::Result<PublishedFile> {
     Ok(PublishedFile { error: "no public Downloads on desktop".into(), ..Default::default() })
   }
   pub fn copy_awake(&self, _on: bool) -> crate::Result<()> {

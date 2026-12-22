@@ -1155,7 +1155,10 @@ body.in-session .toast {
 }
 .copy-row[data-state='failed'] .copy-text { color: oklch(0.62 0.19 25); }
 .overlay-card .copy-row[data-state='failed'] .copy-text { color: oklch(0.74 0.14 25); }
+.copy-question { font-size: 13px; line-height: 1.45; margin-top: 6px; overflow-wrap: anywhere; }
 .copy-actions { display: flex; gap: 8px; margin-top: 8px; }
+/* Three long answers: one below the other. */
+.copy-row[data-state='asks'] .copy-actions { flex-direction: column; }
 .copy-actions button {
 	flex: 1;
 	min-height: var(--touch-min);
