@@ -1155,4 +1155,54 @@ mod session_tests {
         assert_eq!(std::fs::read_dir(temp).unwrap().count(), 0);
         tasks.iter().for_each(|t| t.abort());
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_outlives_a_restart_and_takes_one_answer() {
+        let (phone, pair) = (Phone::new("asked"), Pair::new().await);
+        let computer = phone.dir().join("computer");
+        let tasks = pair.connect_to(&phone, &Arc::default(), Some(computer.clone())).await;
+        let there = game(&computer.join("saved"), 1000);
+        std::fs::write(there.join("readme.txt"), "a newer save over there").unwrap();
+        let from = game(&phone.dir().join("src"), 1000);
+        let id = phone.send(&from);
+        phone.until(CLIENT, asks).await;
+        tasks.iter().for_each(|t| t.abort());
+        down(phone.0.handle(), Role::Client, 0);
+        // Too late: the session is over.
+        assert!(copy_control(phone.0.handle().clone(), Role::Client, 0, id.clone(), Action::Update).is_err());
+        // The right to read the files is still needed.
+        assert!(sending(phone.0.handle()).contains_key(&id));
+
+        let second = restarted(&phone, "asked-again");
+        let tasks = pair.connect_to(&second, &Arc::default(), Some(computer.clone())).await;
+        second.until(CLIENT, |i| i.status.id == id && asks(i)).await;
+        assert_eq!(std::fs::read(there.join("readme.txt")).unwrap(), b"a newer save over there");
+        second.act(&id, Action::NewCopy);
+        second.act(&id, Action::Update);
+        second.until(CLIENT, |i| i.status.state == State::Done).await;
+        assert_eq!(std::fs::read(there.join("readme.txt")).unwrap(), b"a newer save over there");
+        assert_eq!(std::fs::read(computer.join("saved/Game (1)/readme.txt")).unwrap(), b"hello");
+        second.nothing_is_sent().await;
+        tasks.iter().for_each(|t| t.abort());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fetch_goes_on_in_the_folder_it_began_in() {
+        let (phone, pair) = (Phone::new("fetching"), Pair::new().await);
+        let computer = phone.dir().join("computer");
+        let tasks = pair.connect_to(&phone, &Arc::default(), Some(computer.clone())).await;
+        game(&computer, 100 << 20);
+        let id = copy_fetch(phone.0.handle().clone(), 0, "Game".into(), true).await.unwrap();
+        phone.until(CLIENT, |i| i.status.bytes > 20 << 20).await;
+        tasks.iter().for_each(|t| t.abort());
+        down(phone.0.handle(), Role::Client, 0);
+        assert!(!phone.received("Game/data/big.pak").exists(), "too fast to interrupt");
+
+        let second = restarted(&phone, "fetching-again");
+        let tasks = pair.connect_to(&second, &Arc::default(), Some(computer.clone())).await;
+        second.until(CLIENT, |i| i.status.id == id && i.status.state == State::Done).await;
+        assert_eq!(std::fs::metadata(phone.received("Game/data/big.pak")).unwrap().len(), 100 << 20);
+        assert!(!second.received("Game").exists() && !phone.received("Game (1)").exists());
+        tasks.iter().for_each(|t| t.abort());
+    }
 }
