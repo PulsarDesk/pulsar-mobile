@@ -167,7 +167,16 @@ impl<R: Runtime> PulsarVideo<R> {
   pub fn host_pointer_button(&self, button: u8, down: bool) -> crate::Result<AttachResponse> {
     self
       .0
-      .run_mobile_plugin("hostPointerButton", PointerBtnArgs { button, down })
+      .run_mobile_plugin("hostPointerButton", PointerBtnArgs { button, down, let_go: false })
+      .map_err(Into::into)
+  }
+
+  /// Let go of a button whose session ended or lost control. Unlike a release by the client it
+  /// only lifts a finger that is still down, and never replays the stroke.
+  pub fn host_pointer_let_go(&self, button: u8) -> crate::Result<AttachResponse> {
+    self
+      .0
+      .run_mobile_plugin("hostPointerButton", PointerBtnArgs { button, down: false, let_go: true })
       .map_err(Into::into)
   }
 
@@ -637,9 +646,11 @@ struct PointerRelArgs {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct PointerBtnArgs {
   button: u8,
   down: bool,
+  let_go: bool,
 }
 
 #[derive(Serialize)]

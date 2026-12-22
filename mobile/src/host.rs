@@ -299,16 +299,52 @@ fn set_control(
         .collect()
 }
 
-/// The ups for every key and button in `held`. A Meta (Win) key let go here must not count as
-/// tapped alone, which opens the home screen: a key without a function goes first.
-fn let_go(held: &mut HeldInput) -> Vec<InputEvent> {
-    const META: [u32; 2] = [125, 126];
-    const NO_KEY: u32 = 0;
-    let mut ups = held.release();
-    if ups.iter().any(|e| matches!(e, InputEvent::Key { code, .. } if META.contains(code))) {
-        ups.insert(0, InputEvent::Key { code: NO_KEY, down: true });
+/// The keys and buttons each session (by `sid`) holds down on this phone.
+type HeldBySession = Mutex<HashMap<u32, (Vec<u32>, Vec<u8>)>>;
+static HELD: std::sync::LazyLock<HeldBySession> = std::sync::LazyLock::new(Default::default);
+
+/// What one session holds down.
+struct SessionHeld<'a> {
+    sid: u32,
+    own: HeldInput,
+    all: &'a HeldBySession,
+}
+
+impl<'a> SessionHeld<'a> {
+    fn new(sid: u32, all: &'a HeldBySession) -> Self {
+        Self { sid, own: HeldInput::new(), all }
     }
-    ups
+
+    /// Note an event that is injected.
+    fn observe(&mut self, ev: &InputEvent) {
+        if matches!(ev, InputEvent::Key { .. } | InputEvent::PointerButton { .. }) {
+            self.own.observe(ev);
+            self.all.lock().unwrap().insert(self.sid, self.own.snapshot());
+        }
+    }
+
+    /// The ups for everything it holds, except what another session holds too: a client that
+    /// reconnected must not lose a key or its drag when its old session times out. A Meta (Win)
+    /// key let go here must not count as tapped alone, which opens the home screen: a key without
+    /// a function goes first.
+    fn let_go(&mut self) -> Vec<InputEvent> {
+        const META: [u32; 2] = [125, 126];
+        const NO_KEY: u32 = 0;
+        let mut ups = self.own.release();
+        let mut all = self.all.lock().unwrap();
+        all.remove(&self.sid);
+        ups.retain(|up| {
+            !all.values().any(|(keys, buttons)| match up {
+                InputEvent::Key { code, .. } => keys.contains(code),
+                InputEvent::PointerButton { button, .. } => buttons.contains(button),
+                _ => false,
+            })
+        });
+        if ups.iter().any(|e| matches!(e, InputEvent::Key { code, .. } if META.contains(code))) {
+            ups.insert(0, InputEvent::Key { code: NO_KEY, down: true });
+        }
+        ups
+    }
 }
 
 /// The next input event of a session that may control this phone; the events of one that may not
@@ -318,7 +354,7 @@ async fn next_input(
     events: &mut tokio::sync::mpsc::UnboundedReceiver<InputEvent>,
     control_lost: &Notify,
     view_only: &AtomicBool,
-    held: &mut HeldInput,
+    held: &mut SessionHeld<'_>,
     inject: impl Fn(InputEvent),
 ) -> Option<InputEvent> {
     loop {
@@ -329,7 +365,7 @@ async fn next_input(
         };
         let watching = view_only.load(Ordering::Relaxed);
         if ended || watching {
-            let_go(held).into_iter().for_each(&inject);
+            held.let_go().into_iter().for_each(&inject);
         }
         if ended {
             return None;
@@ -1209,10 +1245,10 @@ pub async fn go_online<R: Runtime>(
                             let mut scroll_notches = ScrollNotches::default();
                             // Keys / buttons injected and still down, released when control
                             // is revoked mid-press or the session ends: their ups never come.
-                            let mut held = HeldInput::new();
+                            let mut held = SessionHeld::new(sid, &HELD);
                             let release = |up: InputEvent| match up {
-                                InputEvent::PointerButton { button, down } => {
-                                    let _ = app_in.pulsar_video().host_pointer_button(button, down);
+                                InputEvent::PointerButton { button, .. } => {
+                                    let _ = app_in.pulsar_video().host_pointer_let_go(button);
                                 }
                                 InputEvent::Key { code, down } => {
                                     let _ = app_in.pulsar_video().host_key(code, down);
@@ -1937,7 +1973,7 @@ mod control_tests {
     async fn drain(
         rx: &mut tokio::sync::mpsc::UnboundedReceiver<InputEvent>,
         p: &PeerHandle,
-        held: &mut HeldInput,
+        held: &mut SessionHeld<'_>,
     ) -> (Vec<InputEvent>, Vec<InputEvent>) {
         let (mut passed, ups) = (Vec::new(), Mutex::new(Vec::new()));
         let inject = |e| ups.lock().unwrap().push(e);
@@ -1962,7 +1998,8 @@ mod control_tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let peers = HashMap::from([(1, peer(Some(7)))]);
         let p = &peers[&1];
-        let mut held = HeldInput::new();
+        let all = HeldBySession::default();
+        let mut held = SessionHeld::new(1, &all);
         for ev in [key(ALT, true), key(CTRL, true), key(CTRL, false), click(true)] {
             tx.send(ev).unwrap();
         }
@@ -1979,16 +2016,36 @@ mod control_tests {
         assert_eq!(drain(&mut rx, p, &mut held).await, (vec![key(CTRL, true)], vec![]));
         drop(tx);
         assert_eq!(drain(&mut rx, p, &mut held).await, (vec![], vec![key(CTRL, false)]));
+        assert!(all.lock().unwrap().is_empty());
     }
 
     #[test]
     fn letting_go_of_meta_is_not_a_tap() {
         let key = |code, down| InputEvent::Key { code, down };
-        let mut held = HeldInput::new();
+        let all = HeldBySession::default();
+        let mut held = SessionHeld::new(1, &all);
         held.observe(&key(56, true));
         held.observe(&key(125, true));
-        assert_eq!(let_go(&mut held), [key(0, true), key(56, false), key(125, false)]);
-        assert!(let_go(&mut held).is_empty());
+        assert_eq!(held.let_go(), [key(0, true), key(56, false), key(125, false)]);
+        assert!(held.let_go().is_empty());
+    }
+
+    /// The client reconnected while its old session was still timing out.
+    #[test]
+    fn an_old_session_does_not_lift_what_the_new_one_holds() {
+        let key = |code, down| InputEvent::Key { code, down };
+        let click = |down| InputEvent::PointerButton { button: 0, down };
+        let all = HeldBySession::default();
+        let (mut old, mut new) = (SessionHeld::new(1, &all), SessionHeld::new(2, &all));
+        for ev in [key(29, true), key(56, true), key(125, true), click(true)] {
+            old.observe(&ev);
+        }
+        for ev in [key(29, true), key(125, true), click(true), key(42, true), key(42, false)] {
+            new.observe(&ev);
+        }
+        assert_eq!(old.let_go(), [key(56, false)]);
+        assert_eq!(new.let_go(), [key(0, true), key(29, false), key(125, false), click(false)]);
+        assert!(all.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

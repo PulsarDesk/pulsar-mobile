@@ -305,6 +305,8 @@ class PointerBtnArgs {
     // pulsar-core mouse_button ids: 0 left, 1 right, 2 middle, 3 back, 4 forward.
     var button: Int = 0
     var down: Boolean = false
+    // The session ended or lost control: lift the finger if it is down, do nothing else.
+    var letGo: Boolean = false
 }
 
 @InvokeArg
@@ -1067,7 +1069,7 @@ class PulsarVideoPlugin(private val activity: Activity) : Plugin(activity) {
             activity.runOnUiThread {
                 if (svc != null && svc.dragging) {
                     svc.dragEnd(cursorX, cursorY)
-                } else {
+                } else if (!a.letGo) {
                     // Fallback (API<26 or the live stroke got cancelled): replay one stroke.
                     val elapsed = (System.currentTimeMillis() - downTime).coerceIn(0L, 2000L)
                     svc?.gesture(downX, downY, cursorX, cursorY, elapsed)
