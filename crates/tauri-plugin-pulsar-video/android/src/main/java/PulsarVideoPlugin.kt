@@ -1811,9 +1811,9 @@ class PulsarVideoPlugin(private val activity: Activity) : Plugin(activity) {
 
     // ---------------- keep a running copy going with the screen off ----------------
 
-    // CPU and Wi-Fi stay on while files move. Rust asks again about once a minute as long as
-    // bytes arrive, so the locks run out by themselves when a copy stalls or the app hangs: a
-    // forgotten session cannot drain the battery overnight.
+    // CPU and Wi-Fi stay on while a copy runs. Rust asks again once a minute, for an hour at most
+    // without any progress, so the locks run out by themselves when a copy stalls or the app hangs:
+    // a forgotten session cannot drain the battery overnight.
     private var copyWifi: WifiManager.WifiLock? = null
     private var copyCpu: PowerManager.WakeLock? = null
     private val copyHandler = android.os.Handler(android.os.Looper.getMainLooper())

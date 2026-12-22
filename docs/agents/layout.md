@@ -44,7 +44,9 @@ Part of the pulsar-mobile agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
   Relay limit: a copy stops with `relay_limit` and waits for "Continue" in a new session.
   `relay_spent` says that this very session used it up; "Continue" is hidden then, as it does nothing.
   While a copy runs the plugin's `copyAwake` holds a partial wake lock and a Wi-Fi lock, renewed
-  every minute. Whether a session survives in the background is as before; the copy goes on with
+  every minute by the clock, not by arriving bytes: while files are compared, or the other device
+  copies the start of a large one, there may be no news for minutes. After an hour without any the
+  phone may sleep. Whether a session survives in the background is as before; the copy goes on with
   the next session to that device.
   UI: `ui/js/copies.js` (rows, question, texts, toasts), used by the overlay's Files card and the
   host screen. Each `Reason` and `Obstacle` of the engine has its text in the five `i18n/` files.

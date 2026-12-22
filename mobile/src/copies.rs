@@ -39,6 +39,9 @@ const KEPT: Duration = Duration::from_secs(14 * 24 * 3600);
 const FINISHED_KEPT: usize = 20;
 /// A running copy asks for a phone that stays awake this often (the plugin's locks last longer).
 const AWAKE_EVERY: Duration = Duration::from_secs(60);
+/// A running copy may be quiet: files are compared, or the start of a large one is copied on the
+/// other device, and that can take minutes. After this long the phone may sleep all the same.
+const QUIET_MAX: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -98,14 +101,15 @@ struct Live {
 /// What a new status means for the app.
 struct Update {
     item: Item,
-    /// Bytes arrived since the last one.
+    /// It began to run, or got further since the last one.
     moved: bool,
 }
 
 impl Live {
     fn update(&mut self, key: Key, status: Status) -> Update {
         let i = self.items.iter().position(|i| i.status.id == status.id);
-        let moved = status.state == State::Running && i.is_none_or(|i| self.items[i].status.bytes != status.bytes);
+        let at = |s: &Status| (s.state == State::Running, s.files, s.bytes, s.current.clone());
+        let moved = status.state == State::Running && i.is_none_or(|i| at(&self.items[i].status) != at(&status));
         let limit = status.state == State::Paused(Reason::RelayLimit);
         let item = match i {
             Some(i) => {
@@ -129,17 +133,58 @@ impl Live {
     }
 }
 
+/// Keeps the phone awake while a copy runs, whether it says something or not.
+#[derive(Default)]
+struct Awake {
+    /// When a copy got further last; `None` = the phone may sleep.
+    moved: Option<Instant>,
+    /// Changes when it is switched on: the renewal of an earlier time ends.
+    turn: u64,
+}
+
+impl Awake {
+    /// Something moved. Returns the turn to renew if it was off.
+    fn moved(&mut self, now: Instant) -> Option<u64> {
+        let was = self.moved.replace(now);
+        self.turn += was.is_none() as u64;
+        was.is_none().then_some(self.turn)
+    }
+
+    /// Off. `false`: it was already.
+    fn off(&mut self) -> bool {
+        self.moved.take().is_some()
+    }
+
+    /// Time to renew: is it still the phone's `turn` to stay awake? `None`: that is not for this one
+    /// to say.
+    fn renew(&mut self, turn: u64, running: bool, now: Instant) -> Option<bool> {
+        let moved = self.moved.filter(|_| self.turn == turn)?;
+        let on = running && now.duration_since(moved) < QUIET_MAX;
+        if !on {
+            self.moved = None;
+        }
+        Some(on)
+    }
+}
+
 /// The documents each copy sends ([`docs::Key::at`]), by its id.
 type Sending = HashMap<String, Vec<String>>;
 
 #[derive(Default)]
 pub struct Copies {
     live: Mutex<HashMap<Key, Live>>,
-    awake: Mutex<Option<Instant>>,
+    awake: Mutex<Awake>,
     /// Held while the list of what is being sent ([`sending`]) and the rights to read it change, and
     /// from `send` until the list has the copy: it may be over before that.
     sending: Mutex<()>,
     gens: AtomicU64,
+}
+
+impl Copies {
+    fn running(&self) -> bool {
+        let running = |i: &Item| i.status.state == State::Running;
+        self.live.lock().unwrap().values().any(|l| l.items.iter().any(running))
+    }
 }
 
 fn data_dir<R: Runtime>(app: &AppHandle<R>) -> PathBuf {
@@ -406,28 +451,37 @@ fn finish_received<R: Runtime>(app: &AppHandle<R>, key: Key, mut item: Item) {
     let _ = app.emit("copy-status", &item);
 }
 
-/// CPU and Wi-Fi stay on while bytes move, also with the screen off. The plugin lets go by itself
+/// CPU and Wi-Fi stay on while a copy runs, also with the screen off. The plugin lets go by itself
 /// when nobody asks again.
 fn keep_awake<R: Runtime>(app: &AppHandle<R>, moved: bool) {
     let copies = app.state::<Copies>();
-    let on = {
-        let mut awake = copies.awake.lock().unwrap();
-        if moved {
-            if awake.is_some_and(|t| t.elapsed() < AWAKE_EVERY) {
-                return;
+    if moved {
+        let Some(turn) = copies.awake.lock().unwrap().moved(Instant::now()) else {
+            return;
+        };
+        stay_awake(app, true);
+        let app = app.clone();
+        // By the clock: a sender hears nothing while the other device is busy with a large file.
+        tauri::async_runtime::spawn(async move {
+            loop {
+                tokio::time::sleep(AWAKE_EVERY).await;
+                let copies = app.state::<Copies>();
+                let running = copies.running();
+                let Some(on) = copies.awake.lock().unwrap().renew(turn, running, Instant::now()) else {
+                    return;
+                };
+                stay_awake(&app, on);
+                if !on {
+                    return;
+                }
             }
-            *awake = Some(Instant::now());
-            true
-        } else {
-            let running = |i: &Item| i.status.state == State::Running;
-            let live = copies.live.lock().unwrap();
-            if awake.is_none() || live.values().any(|l| l.items.iter().any(running)) {
-                return;
-            }
-            *awake = None;
-            false
-        }
-    };
+        });
+    } else if !copies.running() && copies.awake.lock().unwrap().off() {
+        stay_awake(app, false);
+    }
+}
+
+fn stay_awake<R: Runtime>(app: &AppHandle<R>, on: bool) {
     let app = app.clone();
     std::thread::spawn(move || {
         if let Err(e) = app.pulsar_video().copy_awake(on) {
@@ -598,14 +652,39 @@ mod tests {
     }
 
     #[test]
-    fn only_arriving_bytes_keep_the_phone_awake() {
+    fn a_copy_that_gets_further_keeps_the_phone_awake() {
         let mut l = live();
         assert!(!l.update(KEY, status("a", State::Waiting, 0)).moved);
         assert!(l.update(KEY, status("a", State::Running, 10)).moved);
         assert!(!l.update(KEY, status("a", State::Running, 10)).moved);
         assert!(l.update(KEY, status("a", State::Running, 11)).moved);
+        // Files that are compared one after the other: no byte is counted yet.
+        let looking = |at: &str| Status { current: at.into(), ..status("a", State::Running, 11) };
+        assert!(l.update(KEY, looking("save1")).moved);
+        assert!(l.update(KEY, looking("save2")).moved);
+        assert!(!l.update(KEY, looking("save2")).moved);
         assert!(!l.update(KEY, status("a", State::Paused(Reason::NoSpace), 12)).moved);
         assert_eq!(l.items.len(), 1);
+        // It began to run, with nothing copied yet.
+        l.update(KEY, status("b", State::Waiting, 0));
+        assert!(l.update(KEY, status("b", State::Running, 0)).moved);
+    }
+
+    #[test]
+    fn the_phone_stays_awake_while_a_copy_is_quiet() {
+        let (mut a, t0) = (Awake::default(), Instant::now());
+        let after = |min: u64| t0 + Duration::from_secs(min * 60);
+        let first = a.moved(t0).expect("it was off");
+        assert_eq!(a.moved(t0), None, "renewed by one only");
+        // Nothing is said for 40 minutes, but it runs.
+        assert_eq!(a.renew(first, true, after(40)), Some(true));
+        // Nor for ever, and not when it stands still.
+        assert_eq!(a.renew(first, true, after(61)), Some(false));
+        assert!(!a.off());
+        let second = a.moved(after(62)).expect("it was off");
+        assert_eq!(a.renew(first, true, after(63)), None, "of an earlier time");
+        assert_eq!(a.renew(second, false, after(63)), Some(false));
+        assert_eq!(a.renew(second, true, after(64)), None);
     }
 
     #[test]
