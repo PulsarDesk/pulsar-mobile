@@ -43,6 +43,11 @@ Part of the pulsar-mobile agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
   address, plus a total), counted before the check and refunded when it was right. Clients that
   proved it before (`password_clients.json`) are counted apart, so strangers cannot use up their
   limit. Over the limit the one-time password and the approval sheet still work.
+  approvals.rs: requests that ask for Allow / Deny. At most 2 per source and 4 in all within
+  30 s get the sheet (known clients: 4 of their own); any other still waits 60 s for the password,
+  which is now also read while the sheet is open. `ui/js/approval-queue.js` shows one request at
+  a time, oldest first, and binds each tap to the request on screen; `session-request-closed`
+  takes one off the sheet.
   pad_feed.rs: physical gamepads — Kotlin `PadInput` sends pad state over a loopback
   UDP socket (token-prefixed datagrams), forwarded to the active pane's host as
   `GamepadSlot`; neutral state on focus loss / pane change / session end; rumble back.

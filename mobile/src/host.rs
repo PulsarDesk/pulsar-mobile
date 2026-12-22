@@ -10,7 +10,7 @@
 //! * `new_password` — rotates the OTP in-place (`Arc<Mutex<String>>`), emits
 //!   `host-password`.
 //! * `respond_request` — resolves the per-incoming approval oneshot (feeds the
-//!   `session-request` / `respond_request` race). Auto-deny fires after 30 s.
+//!   `session-request` / `respond_request` race, `approvals.rs`). Auto-deny fires after 30 s.
 //! * `disconnect_session` — kicks an active peer by `sid`.
 //! * `open_a11y_settings` / `a11y_enabled` — plugin passthrough (unchanged).
 //!
@@ -29,7 +29,8 @@
 //! | Event | Payload |
 //! |---|---|
 //! | `host-password` | `{password:String}` |
-//! | `session-request` | `{reqId:u32, peer:String, hasPassword:bool}` |
+//! | `session-request` | `{reqId:u32, peer:String, hasPassword:bool, name:String?, id:String?}` |
+//! | `session-request-closed` | `{reqId:u32}`: a connect or pairing request is over |
 //! | `host-peer-connected` | `{sid:u32, peer:String}` |
 //! | `host-peer-disconnected` | `{sid:u32}` |
 
@@ -45,9 +46,10 @@ use tauri_plugin_pulsar_video::PulsarVideoExt;
 use tokio::sync::{oneshot, Notify};
 
 use pulsar_core::service::{
-    accept, gen_password, media, need_password, recv_auth, reject, serve_with, Credential,
-    DataHandlers, DataMsg, DisplayInfo, InputEvent, StreamCaps,
+    accept, gen_password, media, need_password, recv_auth, reject, serve_with, DataHandlers,
+    DataMsg, DisplayInfo, InputEvent, StreamCaps,
 };
+use crate::approvals::{self, Passwords, Proof, Verdict};
 use crate::client::parse_mode;
 use crate::config::load_config;
 use crate::guess_limit::{self, Source};
@@ -62,6 +64,10 @@ static NEXT_SID: AtomicU32 = AtomicU32::new(1);
 fn next_sid() -> u32 {
     NEXT_SID.fetch_add(1, Ordering::Relaxed)
 }
+
+/// Request ids (connect and pairing) are unique for the whole process: with one counter per
+/// `HostState`, an answer to a request from before going offline could hit a new one.
+static NEXT_REQ: AtomicU32 = AtomicU32::new(1);
 
 // ── Active stream counter ─────────────────────────────────────────────────────
 
@@ -236,6 +242,13 @@ pub(crate) struct PeerHandle {
     pub(crate) view_only: Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// A request that waits for Allow / Deny or a password.
+pub(crate) struct PendingRequest {
+    answer: oneshot::Sender<bool>,
+    /// On the sheet; else over the limit of open requests (`approvals::Asked`).
+    shown: bool,
+}
+
 /// Managed state for the host accept loop. A fresh `Arc<HostState>` is created
 /// (and stored via the `Mutex<Arc<HostState>>` managed type) each time `go_online`
 /// is called, cancelling the previous loop.
@@ -246,10 +259,8 @@ pub struct HostState {
     pub otp: Arc<Mutex<String>>,
     /// Active peer sessions: sid → kick handle.
     pub(crate) peers: Mutex<HashMap<u32, PeerHandle>>,
-    /// Per-incoming-request approval oneshots: reqId → sender.
-    pub pending: Mutex<HashMap<u32, oneshot::Sender<bool>>>,
-    /// Monotonically-increasing request ID for the current accept loop.
-    pub next_req: AtomicU32,
+    /// Open requests by reqId. Dropping one refuses it.
+    pub(crate) pending: Mutex<HashMap<u32, PendingRequest>>,
 }
 
 impl Default for HostState {
@@ -259,7 +270,6 @@ impl Default for HostState {
             otp: Arc::new(Mutex::new(String::new())),
             peers: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
-            next_req: AtomicU32::new(1),
         }
     }
 }
@@ -282,6 +292,12 @@ struct SessionRequestPayload {
     name: Option<String>,
     /// Its relay id (9-digit) from that same matched beacon, when it's relay-registered.
     id: Option<String>,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct RequestClosedPayload {
+    req_id: u32,
 }
 
 #[derive(Serialize, Clone)]
@@ -331,7 +347,9 @@ pub struct OnlineResult {
 ///    (`guess_limit` bounds the guesses at the connect password; one over the limit goes on
 ///    to 3).
 /// 3. Otherwise send `NeedPassword` (so the client prompts), emit `session-request`,
-///    then race: UI `respond_request` **vs.** 30-second auto-deny.
+///    then race: UI `respond_request` **vs.** the password the client types **vs.** 30-second
+///    auto-deny. Over the limit of open requests (`approvals::Asked`) nothing is shown and only
+///    the password counts.
 ///
 /// Returns `true` if the session should proceed.
 /// Resolve the connecting peer's (name, relay id) for the approval sheet by matching the
@@ -374,97 +392,110 @@ async fn approval_race<R: Runtime>(
     let first = recv_auth(sess).await;
     let has_pw = first.as_ref().is_some_and(|a| !a.is_empty());
 
-    let otp = host_state.otp.lock().unwrap().clone();
-    // Guesses at the connect password are limited (`guess_limit`). A client that proved the
-    // connect password before is counted by its key (verified by the session handshake).
+    // Guesses at the connect password are limited (`guess_limit`).
     let pubkey = sess.peer_pubkey().await;
-    let source = match pubkey {
-        Some(k) if crate::trust::knows_password(app, &k) => Source::Known(k),
-        _ => Source::net(sess.peer_addr().await.map(|a| a.ip())),
+    let source = request_source(app, sess).await;
+    let passwords = Passwords {
+        limiter: &guess_limit::LIMITER,
+        source,
+        otp: &host_state.otp,
+        fixed: connect_password,
     };
     // PAKE for new clients (the password never travels), plaintext compare for old ones.
-    let cred = match first {
-        Some(a) => guess_limit::verify(&guess_limit::LIMITER, source, a, sess, &otp, connect_password).await,
-        None => Credential::None,
+    let first = match first {
+        Some(a) => passwords.check(sess, a).await,
+        None => None,
+    };
+    let verdict = match first {
+        Some(proof) => Verdict::Proved(proof),
+        // Slow path: tell the client a password is required, show the approval sheet, then race
+        // the UI vs. a password vs. auto-deny.
+        None => {
+            let _ = need_password(sess).await;
+            let req_id = NEXT_REQ.fetch_add(1, Ordering::Relaxed);
+            let shown = approvals::ASKED.lock().unwrap().begin(req_id, source, std::time::Instant::now());
+            let rx = add_request(host_state, req_id, shown);
+            if shown {
+                let (name, id) = peer_identity(app, sess).await;
+                let payload = SessionRequestPayload {
+                    req_id,
+                    peer: peer.to_string(),
+                    has_password: has_pw,
+                    name,
+                    id,
+                };
+                show_request(app, "session-request", payload, peer);
+            } else {
+                log::warn!("pulsar host: too many open requests — {peer} gets no approval sheet, only a password lets it in");
+            }
+            let verdict = approvals::race(sess, rx, shown, &passwords).await;
+            close_request(app, host_state, req_id, verdict != Verdict::Refused);
+            verdict
+        }
     };
 
-    // Fast path: correct OTP — consume it only if it is still the live one (single use).
-    if cred == Credential::OneTime {
-        let rotated = {
-            let mut g = host_state.otp.lock().unwrap();
-            if !otp.is_empty() && *g == otp {
-                let new_pw = gen_password();
-                *g = new_pw.clone();
-                Some(new_pw)
-            } else {
-                None
+    if verdict == Verdict::Refused {
+        let _ = reject(sess).await;
+        return None;
+    }
+    let _ = accept(sess).await;
+    match verdict {
+        Verdict::Proved(Proof::OneTime { fresh }) => {
+            let _ = app.emit("host-password", HostPasswordPayload { password: fresh });
+            Some(AuthVia::Password)
+        }
+        Verdict::Proved(Proof::Fixed) => {
+            if let Some(k) = pubkey {
+                crate::trust::note_password_client(app, &k, peer);
             }
-        };
-        if let Some(new_pw) = rotated {
-            let _ = accept(sess).await;
-            let _ = app.emit("host-password", HostPasswordPayload { password: new_pw });
-            return Some(AuthVia::Password);
+            Some(AuthVia::Password)
         }
+        _ => Some(AuthVia::Operator),
     }
+}
 
-    // Fast path: standing connect-password.
-    if cred == Credential::Fixed {
-        let _ = accept(sess).await;
-        if let Some(k) = pubkey {
-            crate::trust::note_password_client(app, &k, peer);
-        }
-        return Some(AuthVia::Password);
+/// Whom a session's guesses and requests count against: a client that proved the connect
+/// password before by its key (verified by the session handshake), anyone else by address.
+async fn request_source<R: Runtime>(app: &AppHandle<R>, sess: &pulsar_core::Session) -> Source {
+    match sess.peer_pubkey().await {
+        Some(k) if crate::trust::knows_password(app, &k) => Source::Known(k),
+        _ => Source::net(sess.peer_addr().await.map(|a| a.ip())),
     }
+}
 
-    // Slow path: tell the client a password is required, show the approval sheet,
-    // then race the UI vs. auto-deny.
-    let _ = need_password(sess).await;
+/// Register an open request; the answer arrives on the returned channel. [`close_request`] must
+/// follow.
+fn add_request(host_state: &HostState, req_id: u32, shown: bool) -> oneshot::Receiver<bool> {
+    let (answer, rx) = oneshot::channel::<bool>();
+    host_state.pending.lock().unwrap().insert(req_id, PendingRequest { answer, shown });
+    rx
+}
 
-    // Emit session-request so the JS shows the approval bottom-sheet.
-    let req_id = host_state.next_req.fetch_add(1, Ordering::Relaxed);
-    let (name, id) = peer_identity(app, sess).await;
-    let _ = app.emit(
-        "session-request",
-        SessionRequestPayload {
-            req_id,
-            peer: peer.to_string(),
-            has_password: has_pw,
-            name,
-            id,
-        },
-    );
+/// Put a registered request (`event` with `payload`) on the approval sheet.
+fn show_request<R: Runtime>(app: &AppHandle<R>, event: &str, payload: impl Serialize + Clone, peer: &str) {
+    let _ = app.emit(event, payload);
     // Also raise a high-priority Android notification: the JS approval sheet is
     // invisible when the app is backgrounded or the screen is off, so a host phone
     // sitting idle would otherwise give the user no alert. Tapping it relaunches the
     // app to the still-pending sheet (30 s window). No-op on desktop.
     let _ = app.pulsar_video().notify_request(peer);
+}
 
-    // Create the approval oneshot and store it so `respond_request` can resolve it.
-    let (tx, rx) = oneshot::channel::<bool>();
-    host_state.pending.lock().unwrap().insert(req_id, tx);
-
-    // Race: UI response OR 30-second auto-deny.
-    let allowed = tokio::select! {
-        result = rx => result.unwrap_or(false),
-        _ = tokio::time::sleep(Duration::from_secs(30)) => {
-            host_state.pending.lock().unwrap().remove(&req_id);
-            false
-        }
-    };
-
-    // Remove from pending (may already be gone if oneshot was consumed by select).
-    host_state.pending.lock().unwrap().remove(&req_id);
-
-    // Request answered (or auto-denied) — take the heads-up notification down with it.
-    let _ = app.pulsar_video().cancel_notify_request();
-
-    if allowed {
-        let _ = accept(sess).await;
-    } else {
-        let _ = reject(sess).await;
+/// The request is over: take it off the sheet. `settled` = it was allowed or proved a password.
+fn close_request<R: Runtime>(app: &AppHandle<R>, host_state: &HostState, req_id: u32, settled: bool) {
+    if settled {
+        approvals::ASKED.lock().unwrap().settled(req_id);
     }
-
-    allowed.then_some(AuthVia::Operator)
+    let last = {
+        let mut pending = host_state.pending.lock().unwrap();
+        pending.remove(&req_id);
+        !pending.values().any(|p| p.shown)
+    };
+    let _ = app.emit("session-request-closed", RequestClosedPayload { req_id });
+    // The heads-up notification stands for every open request.
+    if last {
+        let _ = app.pulsar_video().cancel_notify_request();
+    }
 }
 
 // ── Pairing (host side) ───────────────────────────────────────────────────────
@@ -474,6 +505,8 @@ async fn approval_race<R: Runtime>(
 #[serde(rename_all = "camelCase")]
 struct PairRequestPayload {
     req_id: u32,
+    /// The connected session that asks; its end takes the request off the sheet.
+    sid: u32,
     peer: String,
     /// The name the client announced (or its verified beacon name).
     name: String,
@@ -483,36 +516,36 @@ struct PairRequestPayload {
     fingerprint: String,
 }
 
-/// How long the pairing sheet waits for the phone's user (the sheet counts the same 30 s;
-/// the client waits `PAIR_WAIT` = 45 s).
-const PAIR_ASK_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Ask the phone's user on the pairing sheet. `Some(allow)`, or `None` on timeout.
+/// Ask the phone's user on the pairing sheet (30 s, as the sheet counts; the client waits
+/// `PAIR_WAIT` = 45 s). `Some(allow)`, or `None` on timeout or with too many requests open.
+#[allow(clippy::too_many_arguments)]
 async fn ask_operator_pair<R: Runtime>(
     app: &AppHandle<R>,
     host_state: &Arc<HostState>,
+    sid: u32,
+    source: Source,
     peer: &str,
     key: &[u8; 32],
     name: &str,
     id: Option<String>,
 ) -> Option<bool> {
-    let req_id = host_state.next_req.fetch_add(1, Ordering::Relaxed);
-    let (tx, rx) = oneshot::channel::<bool>();
-    host_state.pending.lock().unwrap().insert(req_id, tx);
-    let _ = app.emit(
-        "pair-request",
-        PairRequestPayload {
-            req_id,
-            peer: peer.to_string(),
-            name: name.to_string(),
-            id,
-            fingerprint: crate::trust::fingerprint(&crate::trust::key_hex(key)),
-        },
-    );
-    let _ = app.pulsar_video().notify_request(peer);
-    let out = tokio::time::timeout(PAIR_ASK_TIMEOUT, rx).await.ok().and_then(|r| r.ok());
-    host_state.pending.lock().unwrap().remove(&req_id);
-    let _ = app.pulsar_video().cancel_notify_request();
+    let req_id = NEXT_REQ.fetch_add(1, Ordering::Relaxed);
+    if !approvals::ASKED.lock().unwrap().begin(req_id, source, std::time::Instant::now()) {
+        log::warn!("pulsar host: too many open requests — not asking about pairing {peer}");
+        return None;
+    }
+    let payload = PairRequestPayload {
+        req_id,
+        sid,
+        peer: peer.to_string(),
+        name: name.to_string(),
+        id,
+        fingerprint: crate::trust::fingerprint(&crate::trust::key_hex(key)),
+    };
+    let rx = add_request(host_state, req_id, true);
+    show_request(app, "pair-request", payload, peer);
+    let out = tokio::time::timeout(approvals::ASK_TIME, rx).await.ok().and_then(|r| r.ok());
+    close_request(app, host_state, req_id, out == Some(true));
     log::info!("pulsar host: pairing — operator decision for {peer}: {out:?}");
     out
 }
@@ -537,6 +570,8 @@ fn make_on_pair<R: Runtime>(
     fallback_name: Option<String>,
     pubkey: Option<[u8; 32]>,
     via: AuthVia,
+    sid: u32,
+    source: Source,
 ) -> impl FnMut(DataMsg) + Send + 'static {
     let state = Arc::new(Mutex::new(PairState::Idle));
     move |m: DataMsg| {
@@ -586,7 +621,7 @@ fn make_on_pair<R: Runtime>(
                         let (peer, peer_id) = (peer.clone(), peer_id.clone());
                         tauri::async_runtime::spawn(async move {
                             let (paired, reason) =
-                                match ask_operator_pair(&app, &host_state, &peer, &key, &name, peer_id).await {
+                                match ask_operator_pair(&app, &host_state, sid, source, &peer, &key, &name, peer_id).await {
                                     Some(true) => {
                                         crate::trust::add_paired(&app, &key, &name, &label);
                                         (true, "")
@@ -649,6 +684,8 @@ pub async fn go_online<R: Runtime>(
     {
         let prev = app.state::<Mutex<Arc<HostState>>>().lock().unwrap().clone();
         prev.cancel.notify_one();
+        // Its open requests can no longer be answered: refuse them now.
+        prev.pending.lock().unwrap().clear();
     }
 
     // ── Build fresh OTP / HostState ───────────────────────────────────────────
@@ -672,7 +709,6 @@ pub async fn go_online<R: Runtime>(
         otp: Arc::new(Mutex::new(password.clone())),
         peers: Mutex::new(HashMap::new()),
         pending: Mutex::new(HashMap::new()),
-        next_req: AtomicU32::new(1),
     });
     *app.state::<Mutex<Arc<HostState>>>().lock().unwrap() = new_state.clone();
 
@@ -1125,6 +1161,7 @@ pub async fn go_online<R: Runtime>(
                         // Pairing (PairRequest / Unpair): trust this session's key — at once
                         // when it proved a password, after the pairing sheet otherwise.
                         let (beacon_name, beacon_id) = peer_identity(&app3, &sess).await;
+                        let source = request_source(&app3, &sess).await;
                         // Voice calls (call.rs): signalling, the client's mic played here, and
                         // the client's display name for the call card.
                         crate::call::register_host(
@@ -1151,6 +1188,8 @@ pub async fn go_online<R: Runtime>(
                             beacon_name,
                             peer_pubkey,
                             auth_via,
+                            sid,
+                            source,
                         ));
                         // Feed client NACKs to the retransmit ring in the video forwarder above.
                         // MediaNack([0]) is the KEYFRAME-REQUEST sentinel (mirrors the desktop
@@ -1306,6 +1345,8 @@ async fn projection_stopped<R: Runtime>(app: &AppHandle<R>) -> String {
 pub async fn go_offline<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
     let hs = app.state::<Mutex<Arc<HostState>>>().lock().unwrap().clone();
     hs.cancel.notify_one();
+    // Dropping the answers refuses the requests still open.
+    hs.pending.lock().unwrap().clear();
 
     // Kick all active peers.
     let kick_handles: Vec<Arc<Notify>> = hs
@@ -1379,8 +1420,8 @@ pub async fn respond_request<R: Runtime>(
     allow: bool,
 ) -> Result<(), String> {
     let hs = app.state::<Mutex<Arc<HostState>>>().lock().unwrap().clone();
-    if let Some(tx) = hs.pending.lock().unwrap().remove(&req_id) {
-        let _ = tx.send(allow);
+    if let Some(req) = hs.pending.lock().unwrap().remove(&req_id) {
+        let _ = req.answer.send(allow);
     }
     Ok(())
 }

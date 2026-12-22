@@ -7,6 +7,7 @@
 //! video on a surface BEHIND a transparent webview. `pulsar-core` is added at M4.
 
 mod adapt_memory;
+mod approvals;
 mod call;
 mod client;
 mod clipsync;

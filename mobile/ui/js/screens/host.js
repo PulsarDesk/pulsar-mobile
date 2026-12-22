@@ -14,7 +14,9 @@
  *
  * Events listened:
  *   host-password        { password }
- *   session-request      { reqId, peer, hasPassword }
+ *   session-request      { reqId, peer, hasPassword, name, id }
+ *   pair-request         { reqId, sid, peer, name, id, fingerprint }
+ *   session-request-closed { reqId }   (answered, timed out, or the client left)
  *   host-peer-connected  { sid, peer, viewOnly }
  *   host-peer-control    { sid, viewOnly }   (set_peer_control: control allowed / blocked)
  *   host-peer-disconnected { sid }
@@ -34,6 +36,7 @@ import { toast } from '../toast.js';
 import { getConfig } from '../store/config.js';
 import { otpSwitch } from '../otp-rule.js';
 import { withRelayAuth } from '../relay-auth.js';
+import { ApprovalQueue, requestFrom } from '../approval-queue.js';
 import { callFor, callAction, primaryAction, onCalls, callable } from '../call.js';
 
 // ── State ─────────────────────────────────────────────────────────────────────
@@ -41,12 +44,11 @@ import { callFor, callAction, primaryAction, onCalls, callable } from '../call.j
 /** @type {{ sid: number, peer: string, elapsed: number, viewOnly: boolean }[]} */
 let activePeers = [];
 
-/** @type {{ reqId: number, peer: string, hasPassword: boolean, name?: string|null, id?: string|null } | null} */
-let pendingRequest = null;
+/** Requests waiting for Allow / Deny; the sheet shows one at a time. */
+const requests = new ApprovalQueue();
 
-/** Auto-deny countdown timer id */
-let countdownTimer = null;
-let countdownRemaining = 30;
+/** Redraws the sheet (countdown, next request) while requests wait. */
+let sheetTimer = null;
 
 /** Whether we are currently online */
 let isOnline = false;
@@ -303,19 +305,42 @@ function renderPeers() {
 
 // ── Approval sheet ────────────────────────────────────────────────────────────
 
-function openApprovalSheet(req) {
-	pendingRequest = req;
-	countdownRemaining = 30;
+function queueRequest(req) {
+	requests.add(req, Date.now());
+	renderApprovalSheet();
+}
+
+/** Bring the sheet in line with the queue: the shown request, its countdown, or closed. */
+function renderApprovalSheet() {
+	const now = Date.now();
+	const req = requests.current(now);
+	if (requests.size && !sheetTimer) sheetTimer = setInterval(renderApprovalSheet, 200);
+	if (!requests.size) {
+		clearInterval(sheetTimer);
+		sheetTimer = null;
+	}
 
 	const sheet = $('h-req-sheet');
 	const backdrop = $('h-req-backdrop');
 	if (!sheet || !backdrop) return;
+	if (req) {
+		fillApprovalSheet(req);
+		// The auto-deny countdown lives ON the Deny button now, e.g. "Deny (20s)".
+		const left = Math.ceil((req.until - now) / 1000);
+		const denyCnt = $('h-req-deny-cnt');
+		if (denyCnt) denyCnt.textContent = '(' + left + 's)';
+		// Not tappable yet (`armed`): dimmed, so a tap that does nothing is no surprise.
+		const actions = $('h-req-actions');
+		if (actions) actions.style.opacity = requests.armed(now) ? '' : '0.5';
+	}
+	sheet.classList.toggle('open', !!req);
+	backdrop.classList.toggle('open', !!req);
+}
 
-	// Populate.
+function fillApprovalSheet(req) {
 	const nameEl   = $('h-req-name');
 	const detailEl = $('h-req-detail');
 	const pwEl     = $('h-req-pw-status');
-	const denyCnt  = $('h-req-deny-cnt');
 
 	// Identity: prefer the beacon name (present only when the host verified it belongs to
 	// THIS peer), then the relay id (grouped), then the ip. The most human of those is the
@@ -340,38 +365,9 @@ function openApprovalSheet(req) {
 	if (pwEl) {
 		pwEl.textContent = pair
 			? t('m.pair.fingerprint', { fp: req.fingerprint || '?' }) + ' · ' + t('m.pair.reqNote')
-			: (req.hasPassword ? t('approve.pwOk') : t('approve.pwNone'));
+			// A right password never gets here: the host lets that client in without asking.
+			: (req.hasPassword ? t('approve.pwBad') : t('approve.pwNone'));
 	}
-
-	// The auto-deny countdown lives ON the Deny button now, e.g. "Deny (20s)".
-	const setDeny = () => { if (denyCnt) denyCnt.textContent = '(' + countdownRemaining + 's)'; };
-	setDeny();
-
-	sheet.classList.add('open');
-	backdrop.classList.add('open');
-
-	// Start 30s countdown.
-	clearInterval(countdownTimer);
-	countdownTimer = setInterval(() => {
-		countdownRemaining--;
-		setDeny();
-		if (countdownRemaining <= 0) {
-			clearInterval(countdownTimer);
-			countdownTimer = null;
-			closeApprovalSheet();
-		}
-	}, 1000);
-}
-
-function closeApprovalSheet() {
-	clearInterval(countdownTimer);
-	countdownTimer = null;
-	pendingRequest = null;
-
-	const sheet = $('h-req-sheet');
-	const backdrop = $('h-req-backdrop');
-	if (sheet) sheet.classList.remove('open');
-	if (backdrop) backdrop.classList.remove('open');
 }
 
 // ── Commands ──────────────────────────────────────────────────────────────────
@@ -491,6 +487,8 @@ async function goOffline() {
 	myAddr = '';
 	currentOtp = '';
 	activePeers = [];
+	requests.remove(() => true, Date.now());
+	renderApprovalSheet();
 	stopElapsedCounter();
 	renderId();
 	renderOtp();
@@ -534,8 +532,8 @@ async function kickPeer(sid) {
 }
 
 async function respondRequest(allow) {
-	const req = pendingRequest;
-	closeApprovalSheet();
+	const req = requests.answer(Date.now());
+	renderApprovalSheet();
 	if (!req) return;
 	try {
 		await invoke('respond_request', { reqId: req.reqId, allow });
@@ -795,7 +793,7 @@ function buildDOM(root) {
   </div>
 
   <!-- Action buttons — stacked for thumb reach -->
-  <div style="display:flex;flex-direction:column;gap:10px">
+  <div id="h-req-actions" style="display:flex;flex-direction:column;gap:10px">
     <button id="h-req-allow" class="btn btn-primary"
       style="background:var(--ok);box-shadow:none;font-size:17px;padding:16px">
       <svg viewBox="0 0 24 24" fill="none" width="20" height="20">
@@ -941,7 +939,11 @@ function wireButtons() {
 		});
 	}
 
-	// Approval sheet.
+	// Approval sheet. The press says which request the user was looking at.
+	for (const id of ['h-req-sheet', 'h-req-backdrop']) {
+		// Not the made-up one sheet-swipe.js sends after a swipe: the finger went down before it.
+		$(id)?.addEventListener('pointerdown', (e) => { if (e.isTrusted) requests.press(Date.now()); });
+	}
 	$('h-req-allow')?.addEventListener('click', () => respondRequest(true));
 	$('h-req-deny')?.addEventListener('click',  () => respondRequest(false));
 	$('h-req-backdrop')?.addEventListener('click', () => respondRequest(false));
@@ -969,11 +971,15 @@ async function subscribeEvents() {
 	unlisteners.push(
 		await listen('session-request', (payload) => {
 			if (!payload) return;
-			openApprovalSheet({
-				reqId:       payload.reqId || payload.req_id,
-				peer:        payload.peer || '?',
-				hasPassword: !!(payload.hasPassword || payload.has_password),
-			});
+			queueRequest(requestFrom('connect', payload));
+		})
+	);
+
+	unlisteners.push(
+		await listen('session-request-closed', (payload) => {
+			if (!payload) return;
+			requests.remove((r) => r.reqId === payload.reqId, Date.now());
+			renderApprovalSheet();
 		})
 	);
 
@@ -982,15 +988,7 @@ async function subscribeEvents() {
 	unlisteners.push(
 		await listen('pair-request', (payload) => {
 			if (!payload) return;
-			openApprovalSheet({
-				kind:        'pair',
-				reqId:       payload.reqId,
-				peer:        payload.peer || '?',
-				hasPassword: false,
-				name:        payload.name || null,
-				id:          payload.id || null,
-				fingerprint: payload.fingerprint || '',
-			});
+			queueRequest(requestFrom('pair', payload));
 		})
 	);
 
@@ -1020,8 +1018,9 @@ async function subscribeEvents() {
 			if (!payload) return;
 			activePeers = activePeers.filter(p => p.sid !== payload.sid);
 			renderPeers();
-			// If the approval sheet was for this peer (auto-dismiss).
-			if (pendingRequest) closeApprovalSheet();
+			// Its pairing request goes with it; other devices' requests stay.
+			requests.remove((r) => r.sid === payload.sid, Date.now());
+			renderApprovalSheet();
 		})
 	);
 }
@@ -1068,6 +1067,8 @@ function buildContent() {
 	renderOtp();
 	renderPeers();
 	applyUnattendedHost();
+	// A rebuilt sheet starts closed: show the waiting request again.
+	renderApprovalSheet();
 }
 
 function mount() {
