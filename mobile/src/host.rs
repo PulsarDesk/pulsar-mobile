@@ -710,8 +710,6 @@ pub async fn go_online<R: Runtime>(
     };
     let mode = if netmode.is_empty() { cfg.network_mode } else { parse_mode(&netmode) };
 
-    let unattended = cfg.unattended_access;
-
     // ── Cancel any previous accept loop ──────────────────────────────────────
     let peers = {
         let prev = app.state::<Mutex<Arc<HostState>>>().lock().unwrap().clone();
@@ -781,10 +779,12 @@ pub async fn go_online<R: Runtime>(
                     };
                     let app3 = app2.clone();
                     let state3 = state2.clone();
-                    let unatt = unattended;
 
                     tauri::async_runtime::spawn(async move {
                         let began = std::time::Instant::now();
+                        // Read per connection, like the connect password below: switching it off
+                        // in Settings must close the door at once.
+                        let unatt = load_config(&app3).unattended_access;
                         // Identify the peer by their UDP address.
                         let peer = sess.peer_addr()
                             .await
