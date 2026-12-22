@@ -3,9 +3,11 @@
  * `tr` = the translate function, `date` = epoch ms → text.
  */
 
+import { cleanName } from './approval-queue.js';
+
 export const esc = (v) => String(v).replace(/[<>&"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' }[c]));
 
-export const pairedName = (d) => d.name || d.id || d.fingerprint || '';
+export const pairedName = (d) => cleanName(d.name) || d.id || d.fingerprint || '';
 
 /** One device. `blocked`: its control stays blocked until allowed; `paired` false: only that is left. */
 export function pairedRow(d, tr, date) {

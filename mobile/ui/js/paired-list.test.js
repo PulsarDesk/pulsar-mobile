@@ -35,6 +35,12 @@ describe('paired devices list', () => {
 		expect(html).not.toContain('>"');
 	});
 
+	it('shows no text-direction or invisible characters from the name', () => {
+		const html = pairedRow({ ...device, name: 'a\u202Eb' }, t, date);
+		expect(html).toContain('>ab<');
+		expect(revokeText({ ...device, name: '\u200B' }, t)).toContain('with 123?');
+	});
+
 	it('says that removing the pairing lifts the block', () => {
 		expect(revokeText(device, t)).not.toContain('control block');
 		expect(revokeText({ ...device, blocked: true }, t)).toContain('This also removes its control block.');
@@ -43,6 +49,14 @@ describe('paired devices list', () => {
 	it('says that a connected device is disconnected', () => {
 		const ends = [[en, 'its session ends'], [tr, 'oturumu sonlanır'], [ru, 'сеанс завершится'], [kk, 'сеансы аяқталады'], [zh, '会话将结束']];
 		for (const [cat, text] of ends) expect(cat['m.settings.pairedRevokeConfirm']).toContain(text);
+	});
+
+	it('has the same keys and placeholders in every language', () => {
+		const holes = (s) => (s.match(/\{\w+\}/g) || []).sort();
+		for (const cat of [kk, ru, tr, zh]) {
+			expect(Object.keys(cat).sort()).toEqual(Object.keys(en).sort());
+			for (const key of Object.keys(en)) expect([key, holes(cat[key])]).toEqual([key, holes(en[key])]);
+		}
 	});
 
 	it('is translated', () => {

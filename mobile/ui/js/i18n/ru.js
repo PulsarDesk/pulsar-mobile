@@ -718,7 +718,7 @@ export default {
 	"m.settings.pairedSince": "Связано: {d}",
 	"m.settings.pairedLastSeen": "Последнее подключение: {d}",
 	"m.settings.pairedBlocked": "Управление запрещено, пока вы его не разрешите",
-	"m.settings.pairedLeft": "Устройство само удалило сопряжение",
+	"m.settings.pairedLeft": "Устройство само удалило связь",
 	"m.settings.pairedAllow": "Разрешить управление",
 	"m.settings.pairedAllowFailed": "Не удалось сохранить изменение. Повторите попытку.",
 	"m.settings.pairedRevokeBlocked": "Запрет управления тоже будет снят.",
