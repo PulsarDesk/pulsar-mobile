@@ -31,23 +31,49 @@ Part of the pulsar-mobile agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
   copies.rs: copying files and folders over pulsar-core's `transfer` engine (design:
   `docs/agents/file-transfer.md` there), one `Transfers` per session, as client (key = slot) and as host
   (key = sid). A guest with control may send files to the phone; nothing on the phone can be
-  browsed or fetched. An existing file is never replaced, the new one gets a number. Resume state:
-  `<app data>/transfers/client` and `/host`, apart on purpose (see the module header), 14 days.
-  Removing a pairing deletes that device's unfinished copies.
+  browsed or fetched. Resume state: `<app data>/transfers/client` and `/host`, apart on purpose (see
+  the module header), 14 days. Removing a pairing deletes that device's unfinished copies.
+  A folder that exists at the target: `Config::existing` is `Ask` for what the phone starts (sent or
+  fetched), so its user picks "Update the folder / Make a new copy / Cancel" in the copy's row
+  (`copies.js` `asks`; actions `update`, `new_copy`, `cancel` of `copy_control`). Guests of the phone
+  always get a new copy (`overwrite` stays unset) and never replace anything.
   Received: written directly to Downloads/Pulsar Received when the app can write there (Android 11+
   without a permission, 9 and 10 with WRITE_EXTERNAL_STORAGE), else to the app's external files
-  folder. `ReceivedFiles.kt` then posts a notification with Open / Share.
-  Sent: `PickedDocs.kt` opens the system picker (files, or a folder). Android 11+ does not let an
-  app open another app's document by `/proc/self/fd/N` again, and the engine reads by path, so
-  outbox.rs copies the picked documents to `<app data>/outbox` first: that needs their size in
-  free space until the copy ends. Documents that cannot be read are left out and named.
+  folder. `ReceivedFiles.kt` then posts one notification per copy with Open / Share; a copy of
+  several files opens their folder.
+  Relay limit: a copy stops with `relay_limit` and waits for "Continue" in a new session.
+  `relay_spent` says that this very session used it up; "Continue" is hidden then, as it does nothing.
   While a copy runs the plugin's `copyAwake` holds a partial wake lock and a Wi-Fi lock, renewed
   every minute. Whether a session survives in the background is as before; the copy goes on with
   the next session to that device.
-  UI: `ui/js/copies.js` (rows, texts, toasts), used by the overlay's Files card and the host screen.
-  iOS: there is no iOS project yet. The code has paths for it (files by `tauri-plugin-dialog`, no
-  folders, received files in Documents by `Info.ios.plist`); never compiled.
+  UI: `ui/js/copies.js` (rows, question, texts, toasts), used by the overlay's Files card and the
+  host screen. Each `Reason` and `Obstacle` of the engine has its text in the five `i18n/` files.
   Untested on a device (2026-12-22).
+  docs.rs: picked files are sent from where they are, as a `transfer::Tree` over a `Provider`
+  (Android: `PickedDocs.kt`; iOS: docs_ios.rs; desktop runs: plain files). No permission for all
+  files, no extra space, with one exception. `item` is asked for every entry right after its folder
+  was listed; that first answer comes from the listing (per thread), every later one from the
+  provider, so changes are noticed. A size the provider does not know, or says wrong, is taken from
+  the open file.
+  Staging, the exception: a provider may answer with a pipe instead of a file (some cloud storage
+  apps). A pipe can only be read once, from its start, but the engine reads at any offset, goes on in
+  the middle and must know the size first. Such a file is copied to the app's cache when its turn
+  comes, one at a time, without a name, so nothing is left behind. No room for it (256 MB stay
+  free): it counts as unreadable.
+  Restart: the engine hands back the source's key (`docs::Key`), and `Config::restore` makes it
+  again. Android: the document's address; the right to it is kept with
+  `takePersistableUriPermission`. `transfers/sending.json` lists the documents of unfinished copies,
+  and the rights to all others are given back (Android keeps 128 or 512 per app). iOS: a
+  security-scoped bookmark. No access any more: `source_lost`, "pick them again"; picking the same
+  documents on Android goes on with the same copy. A provider that offers no lasting right: the copy
+  goes on after a dropped connection, but not after a restart. One that does not tell a file's time:
+  that file is sent from its beginning each time.
+  iOS: there is no iOS project yet. docs_ios.rs (document picker without a copy, bookmarks) and the
+  folder for received files (Documents, `Info.ios.plist`) are type-checked only. Open question
+  there: iCloud files that are not on the device, read without a file coordinator.
+  net.rs: a relay that answers but does not take the phone (`RELAY_FULL`, `RELAY_AUTH_THROTTLED`)
+  leaves it usable on the LAN. `go_online` returns it as `relay`, a connect by id fails with it; the
+  texts are in `ui/js/relay-auth.js` (`relayRefusalText`). No password prompt: it is not about that.
   trust.rs: the desktop's trust files, same names + JSON shapes — `known_peers.json` (TOFU
   pin of each relay id's host key; `connect_pinned` refuses a changed key with
   `IDENTITY_CHANGED:<id>`, only the user's "trust the new key" → `forget_peer` clears it;
