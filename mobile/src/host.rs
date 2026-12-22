@@ -46,7 +46,7 @@ use tauri_plugin_pulsar_video::PulsarVideoExt;
 use tokio::sync::{oneshot, Notify};
 
 use pulsar_core::service::{
-    accept, gen_password, media, need_password, recv_auth, reject, serve_with, DataHandlers,
+    accept, gen_password, media, need_password, recv_auth, reject, serve_with, AuthAttempt, DataHandlers,
     DataMsg, DisplayInfo, InputEvent, StreamCaps,
 };
 use crate::approvals::{self, Passwords, Proof, Verdict};
@@ -407,7 +407,8 @@ pub struct OnlineResult {
 
 /// Host-side auth race for one incoming session:
 ///
-/// 1. Read the client's first `Auth` message.
+/// 1. Take the client's first `Auth` message (`first`; `None` = garbage / hang-up, treated as
+///    "no password").
 /// 2. If it matches the OTP or standing connect-password → accept immediately
 ///    (`guess_limit` bounds the guesses at the connect password; one over the limit goes on
 ///    to 3).
@@ -452,9 +453,8 @@ async fn approval_race<R: Runtime>(
     host_state: &Arc<HostState>,
     peer: &str,
     connect_password: &str,
+    first: Option<AuthAttempt>,
 ) -> Option<AuthVia> {
-    // Always read the initial Auth first (None = garbage/hang-up → treat as "no password").
-    let first = recv_auth(sess).await;
     let has_pw = first.as_ref().is_some_and(|a| !a.is_empty());
 
     // Guesses at the connect password are limited (`guess_limit`).
@@ -655,6 +655,7 @@ fn make_on_pair<R: Runtime>(
     peer_id: Option<String>,
     fallback_name: Option<String>,
     pubkey: Option<[u8; 32]>,
+    pq: Option<[u8; 32]>,
     via: AuthVia,
     view_only: Arc<AtomicBool>,
     blocked: Arc<AtomicBool>,
@@ -697,7 +698,7 @@ fn make_on_pair<R: Runtime>(
                 };
                 let control = || !view_only.load(Ordering::Relaxed);
                 let by_user = || keep_block(&app, &peers, &key, &blocked);
-                match crate::trust::add_unasked(&app, &key, &name, &label, via, control, by_user) {
+                match crate::trust::add_unasked(&app, &key, pq.as_ref(), &name, &label, via, control, by_user) {
                     true => {
                         *st = PairState::Done(true, String::new());
                         reply(&sender, true, String::new());
@@ -712,7 +713,7 @@ fn make_on_pair<R: Runtime>(
                             let (paired, reason) =
                                 match ask_operator_pair(&app, sid, source, &peer, &key, &name, peer_id).await {
                                     Some(true) => {
-                                        crate::trust::add_paired(&app, &key, &name, &label, || {
+                                        crate::trust::add_paired(&app, &key, pq.as_ref(), &name, &label, || {
                                             keep_block(&app, &peers, &key, &blocked)
                                         });
                                         (true, "")
@@ -860,6 +861,9 @@ pub async fn go_online<R: Runtime>(
 
                     tauri::async_runtime::spawn(async move {
                         let began = std::time::Instant::now();
+                        // The client's access request. It sends it once the post-quantum upgrade is
+                        // done, so its post-quantum identity is known only from here on.
+                        let first = recv_auth(&mut sess).await;
                         // Read per connection, like the connect password below: switching it off
                         // in Settings must close the door at once.
                         let unatt = load_config(&app3).unattended_access;
@@ -872,26 +876,25 @@ pub async fn go_online<R: Runtime>(
                         // The client's STATIC key (verified by the session handshake) —
                         // what a pairing is keyed on, never the spoofable relay id.
                         let peer_pubkey = sess.peer_pubkey().await;
+                        // Its verified post-quantum identity: the pairing is bound to it too.
+                        let peer_pq = sess.peer_pq_key().await;
                         let paired = !unatt
-                            && peer_pubkey.as_ref().is_some_and(|k| crate::trust::is_paired(&app3, k));
+                            && peer_pubkey
+                                .as_ref()
+                                .is_some_and(|k| crate::trust::admit_paired(&app3, k, peer_pq.as_ref()));
 
                         // ── Auth ──────────────────────────────────────────────
                         let auth_via = if unatt {
                             // Unattended: auto-accept, skip both the OTP and the approval
                             // prompt. Unconditional — a stored connect password does not
                             // turn this back into a gated path (see the note above).
-                            let _ = recv_auth(&mut sess).await;
                             let _ = accept(&mut sess).await;
                             Some(AuthVia::Unattended)
                         } else if paired {
                             // Paired device (Settings → Paired devices): no password, no
                             // approval sheet (desktop `Gate::Paired`).
                             log::info!("pulsar host: paired device {peer} — skipping password + approval");
-                            let _ = recv_auth(&mut sess).await;
                             let _ = accept(&mut sess).await;
-                            if let Some(k) = peer_pubkey.as_ref() {
-                                crate::trust::touch_paired(&app3, k);
-                            }
                             Some(AuthVia::Paired)
                         } else {
                             // The connect password is read per connection (like the desktop
@@ -899,7 +902,7 @@ pub async fn go_online<R: Runtime>(
                             // going offline and back — the one-time-password switch depends on
                             // it (off only while a password exists).
                             let cpw = load_config(&app3).connect_password;
-                            approval_race(&app3, &mut sess, &state3, &peer, &cpw).await
+                            approval_race(&app3, &mut sess, &state3, &peer, &cpw, first).await
                         };
 
                         let Some(auth_via) = auth_via else {
@@ -1324,6 +1327,7 @@ pub async fn go_online<R: Runtime>(
                             beacon_id,
                             beacon_name,
                             peer_pubkey,
+                            peer_pq,
                             auth_via,
                             view_only.clone(),
                             blocked,

@@ -10,8 +10,9 @@
 //!   with a different key (`ConnError::IdentityChanged`). A pin is NEVER overwritten
 //!   silently: only the user's explicit "trust the new key" (`forget_peer`) removes it, and
 //!   the next connect pins again.
-//! - `paired_devices.json` (host): the clients this phone trusts by their static key — a
-//!   paired key skips the one-time password and the Allow/Deny sheet.
+//! - `paired_devices.json` (host): the clients this phone trusts by their static key, and by
+//!   their post-quantum identity once it is bound — a paired device skips the one-time password
+//!   and the Allow/Deny sheet.
 //! - `device_creds.json` (client): per target, whether a host accepted our `PairRequest`.
 //!   The desktop also keeps a sealed connect password there; the mobile app saves none, so
 //!   `enc` / `pw` stay empty (kept so the file reads the same on both apps).
@@ -217,6 +218,12 @@ pub(crate) struct PairedDevice {
     /// Epoch ms of the last connection the pairing let in (0 = never since pairing).
     #[serde(default)]
     pub last_seen: u64,
+    /// Hash of the client's post-quantum (ML-DSA-87) identity, lowercase hex
+    /// (`Session::peer_pq_key`), bound when it pairs or on the first post-quantum connection the
+    /// pairing lets in. Once set, the X25519 key alone no longer passes. Empty = not bound yet
+    /// (an older client, or paired before this was stored).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pq: String,
     /// The phone's user blocked its control: its sessions may only watch, until allowed again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub blocked: bool,
@@ -262,6 +269,22 @@ impl TrustStore {
         self.devices.iter().any(|d| d.key == k)
     }
 
+    /// [`is_trusted`](Self::is_trusted), and a device with a post-quantum identity bound shows
+    /// that same one: neither another nor none passes.
+    pub fn is_trusted_pq(&self, key: &[u8; 32], pq: Option<&[u8; 32]>) -> bool {
+        let k = key_hex(key);
+        self.devices.iter().any(|d| d.key == k && (d.pq.is_empty() || pq.is_some_and(|p| key_hex(p) == d.pq)))
+    }
+
+    /// Bind the post-quantum identity of a trusted device that has none bound yet. Never replaces
+    /// one: only removing the pairing does.
+    pub fn bind_pq(&mut self, key: &[u8; 32], pq: Option<&[u8; 32]>) {
+        let k = key_hex(key);
+        if let (Some(d), Some(p)) = (self.devices.iter_mut().find(|d| d.key == k && d.pq.is_empty()), pq) {
+            d.pq = key_hex(p);
+        }
+    }
+
     /// Trust `key` (or refresh its name / label if it already is). True when it was new.
     pub fn add(&mut self, key: &[u8; 32], name: &str, id: &str, now_ms: u64) -> bool {
         let k = key_hex(key);
@@ -293,6 +316,7 @@ impl TrustStore {
             id: clip(id),
             paired_at: now_ms,
             last_seen: 0,
+            pq: String::new(),
             blocked,
         });
         true
@@ -394,58 +418,66 @@ fn store_path<R: Runtime>(app: &AppHandle<R>) -> PathBuf {
     data_file(app, "paired_devices.json")
 }
 
-/// Is this client key paired with this phone?
-pub(crate) fn is_paired<R: Runtime>(app: &AppHandle<R>, key: &[u8; 32]) -> bool {
-    let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    TrustStore::load(&store_path(app)).is_trusted(key)
-}
-
-/// Stamp `last_seen` for a connection the pairing let in.
-pub(crate) fn touch_paired<R: Runtime>(app: &AppHandle<R>, key: &[u8; 32]) {
-    let path = store_path(app);
-    let changed = {
-        let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut s = TrustStore::load(&path);
-        let changed = s.touch(key, now_ms());
-        if changed {
-            s.save(&path);
-        }
-        changed
-    };
-    if changed {
+/// Does the pairing let this client in? Then `last_seen` is stamped and its post-quantum identity
+/// `pq` (known once its first message is here) bound, if none is yet.
+pub(crate) fn admit_paired<R: Runtime>(app: &AppHandle<R>, key: &[u8; 32], pq: Option<&[u8; 32]>) -> bool {
+    let admitted = admit_in(&store_path(app), key, pq);
+    if admitted {
         let _ = app.emit("paired-devices-changed", ());
     }
+    admitted
+}
+
+/// [`admit_paired`] on a store file. Checked and bound under one lock, so of two first connections
+/// with different identities only one gets in.
+fn admit_in(path: &Path, key: &[u8; 32], pq: Option<&[u8; 32]>) -> bool {
+    let _g = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = TrustStore::load(path);
+    if !s.is_trusted_pq(key, pq) {
+        if s.is_trusted(key) {
+            log::warn!("pulsar host: a paired device came without its post-quantum identity: asking as for an unpaired one");
+        }
+        return false;
+    }
+    s.touch(key, now_ms());
+    s.bind_pq(key, pq);
+    s.save(path);
+    true
 }
 
 /// [`add_paired`] when [`pair_decision`] says so. Decided and stored under one lock, so a removal
 /// happens before it (and is seen) or after it (and takes the key off again).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn add_unasked<R: Runtime>(
     app: &AppHandle<R>,
     key: &[u8; 32],
+    pq: Option<&[u8; 32]>,
     name: &str,
     id: &str,
     via: AuthVia,
     control: impl FnOnce() -> bool,
     blocked: impl FnOnce() -> bool,
 ) -> bool {
-    add_if(app, key, name, id, |s| pair_decision(via, control(), s.is_trusted(key)) == PairDecision::Accept, blocked)
+    add_if(app, key, pq, name, id, |s| pair_decision(via, control(), s.is_trusted(key)) == PairDecision::Accept, blocked)
 }
 
 /// Trust the key. `blocked`: the user blocked this session's control before it paired, so the
-/// block is kept with the pairing from now on.
+/// block is kept with the pairing from now on. `pq`: the client's post-quantum identity.
 pub(crate) fn add_paired<R: Runtime>(
     app: &AppHandle<R>,
     key: &[u8; 32],
+    pq: Option<&[u8; 32]>,
     name: &str,
     id: &str,
     blocked: impl FnOnce() -> bool,
 ) {
-    add_if(app, key, name, id, |_| true, blocked);
+    add_if(app, key, pq, name, id, |_| true, blocked);
 }
 
 fn add_if<R: Runtime>(
     app: &AppHandle<R>,
     key: &[u8; 32],
+    pq: Option<&[u8; 32]>,
     name: &str,
     id: &str,
     may: impl FnOnce(&TrustStore) -> bool,
@@ -459,6 +491,7 @@ fn add_if<R: Runtime>(
             return false;
         }
         s.add(key, name, id, now_ms());
+        s.bind_pq(key, pq);
         if blocked() {
             s.set_blocked(key, true);
         }
@@ -805,6 +838,7 @@ mod tests {
         let mut s = TrustStore::load(&p);
         assert!(s.is_blocked(&A) && s.is_trusted(&A) && !s.is_blocked(&B));
         s.touch(&A, 5);
+        s.bind_pq(&A, Some(&[7; 32]));
         s.add(&A, "Laptop 2", "2", 6);
         assert!(s.is_blocked(&A));
         assert!(s.set_blocked(&A, false) && !s.is_blocked(&A) && s.is_trusted(&A));
@@ -870,6 +904,62 @@ mod tests {
         assert!(revoked_since(&key, before) && !revoked_since(&A, before));
         std::thread::sleep(Duration::from_millis(5));
         assert!(!revoked_since(&key, Instant::now()), "one that begins later is judged by the list alone");
+    }
+
+    #[test]
+    fn a_bound_post_quantum_identity_must_match() {
+        let p = tmp("pq");
+        let (pq, other) = ([0x5A; 32], [0x77; 32]);
+        assert!(!admit_in(&p, &A, Some(&pq)) && !p.exists(), "not paired");
+        // Paired before the identity was stored: the X25519 key alone passes, and binds nothing.
+        let mut s = TrustStore::default();
+        s.add(&A, "PC", "1", 1);
+        s.save(&p);
+        assert!(admit_in(&p, &A, None));
+        assert!(TrustStore::load(&p).devices[0].last_seen > 0 && TrustStore::load(&p).devices[0].pq.is_empty());
+        // The first post-quantum connection binds it, after which only that identity passes.
+        assert!(admit_in(&p, &A, Some(&pq)));
+        assert_eq!(TrustStore::load(&p).devices[0].pq, key_hex(&pq));
+        assert!(!admit_in(&p, &A, Some(&other)) && !admit_in(&p, &A, None));
+        assert!(admit_in(&p, &A, Some(&pq)), "a refused connection changes nothing");
+        // Pairing again does not replace it; removing the pairing first does.
+        let mut s = TrustStore::load(&p);
+        s.add(&A, "PC", "1", 2);
+        s.bind_pq(&A, Some(&other));
+        assert!(s.is_trusted_pq(&A, Some(&pq)) && !s.is_trusted_pq(&A, Some(&other)));
+        s.remove_hex(&key_hex(&A));
+        s.add(&A, "PC", "1", 3);
+        s.bind_pq(&A, Some(&other));
+        assert!(s.is_trusted_pq(&A, Some(&other)) && !s.is_trusted_pq(&A, Some(&pq)));
+    }
+
+    /// Real sessions: the client's first message finds its verified identity on the host, and the
+    /// same X25519 key without that identity is asked like an unpaired device.
+    #[tokio::test]
+    async fn the_identity_is_known_with_the_first_message() {
+        use pulsar_core::service::{recv_auth, send_auth};
+        use pulsar_core::{Identity, NetworkMode, Node};
+        let p = tmp("pq-session");
+        let any = "127.0.0.1:0".parse().unwrap();
+        // The relay address is never contacted: neither end registers.
+        let host = Node::bind(any, any, NetworkMode::P2pOnly).await.unwrap();
+        let paired = Identity::generate();
+        let mut s = TrustStore::default();
+        s.add(&paired.public_bytes(), "PC", "1", 1);
+        s.save(&p);
+        let bare = Identity::from_secret_bytes(paired.secret_bytes());
+        for (identity, has_pq, admitted) in
+            [(bare.clone(), false, true), (paired.clone(), true, true), (bare, false, false), (paired, true, true)]
+        {
+            let node = Node::bind_with_identity(any, any, NetworkMode::P2pOnly, "PC".into(), identity).await.unwrap();
+            let mut c = node.connect_direct(host.local_addr().unwrap(), None).await.unwrap();
+            let mut h = host.next_incoming().await.unwrap();
+            send_auth(&mut c, "").await.unwrap();
+            assert!(recv_auth(&mut h).await.is_some());
+            let (key, pq) = (h.peer_pubkey().await.unwrap(), h.peer_pq_key().await);
+            assert_eq!(pq.is_some(), has_pq);
+            assert_eq!(admit_in(&p, &key, pq.as_ref()), admitted);
+        }
     }
 
     /// A file of an older Pulsar loads as it is and is written back the same.
