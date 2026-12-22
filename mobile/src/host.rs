@@ -45,6 +45,7 @@ use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tauri_plugin_pulsar_video::PulsarVideoExt;
 use tokio::sync::{oneshot, Notify};
 
+use pulsar_core::input::held::HeldInput;
 use pulsar_core::service::{
     accept, gen_password, media, need_password, recv_auth, reject, serve_with, AuthAttempt, DataHandlers,
     DataMsg, DisplayInfo, InputEvent, StreamCaps,
@@ -240,6 +241,8 @@ pub(crate) struct PeerHandle {
     /// Control revoked: this session's input and clipboard are dropped (Settings → "Start new
     /// connections without control" seeds it; the connection list's control switch flips it).
     pub(crate) view_only: Arc<AtomicBool>,
+    /// Control was just taken away: let go of the keys and buttons the session holds ([`next_input`]).
+    control_lost: Arc<Notify>,
     /// The user blocked it by hand. Not set by "Start new connections without control": only this
     /// is kept when the device pairs.
     blocked: Arc<AtomicBool>,
@@ -288,9 +291,53 @@ fn set_control(
         .map(|(s, p)| {
             p.view_only.store(!allow, Ordering::Relaxed);
             p.blocked.store(!allow, Ordering::Relaxed);
+            if !allow {
+                p.control_lost.notify_one();
+            }
             *s
         })
         .collect()
+}
+
+/// The ups for every key and button in `held`. A Meta (Win) key let go here must not count as
+/// tapped alone, which opens the home screen: a key without a function goes first.
+fn let_go(held: &mut HeldInput) -> Vec<InputEvent> {
+    const META: [u32; 2] = [125, 126];
+    const NO_KEY: u32 = 0;
+    let mut ups = held.release();
+    if ups.iter().any(|e| matches!(e, InputEvent::Key { code, .. } if META.contains(code))) {
+        ups.insert(0, InputEvent::Key { code: NO_KEY, down: true });
+    }
+    ups
+}
+
+/// The next input event of a session that may control this phone; the events of one that may not
+/// are dropped. What it holds is let go through `inject` as soon as it loses control, and when it
+/// ends (`None`).
+async fn next_input(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<InputEvent>,
+    control_lost: &Notify,
+    view_only: &AtomicBool,
+    held: &mut HeldInput,
+    inject: impl Fn(InputEvent),
+) -> Option<InputEvent> {
+    loop {
+        let (ev, ended) = tokio::select! {
+            biased;
+            _ = control_lost.notified() => (None, false),
+            ev = events.recv() => (ev, ev.is_none()),
+        };
+        let watching = view_only.load(Ordering::Relaxed);
+        if ended || watching {
+            let_go(held).into_iter().for_each(&inject);
+        }
+        if ended {
+            return None;
+        }
+        if ev.is_some() && !watching {
+            return ev;
+        }
+    }
 }
 
 /// A request that waits for Allow / Deny or a password.
@@ -929,21 +976,23 @@ pub async fn go_online<R: Runtime>(
                                 let (view_only, blocked) =
                                     start_control(&peers, peer_pubkey.as_ref(), auth_via, by_user, start_view_only);
                                 let view_only = Arc::new(AtomicBool::new(view_only));
+                                let control_lost = Arc::new(Notify::new());
                                 let blocked = Arc::new(AtomicBool::new(blocked));
                                 peers.insert(
                                     sid,
                                     PeerHandle {
                                         kick: kick.clone(),
                                         view_only: view_only.clone(),
+                                        control_lost: control_lost.clone(),
                                         blocked: blocked.clone(),
                                         key: peer_pubkey,
                                         peer: peer.clone(),
                                         pq,
                                     },
                                 );
-                                Some((view_only, blocked))
+                                Some((view_only, control_lost, blocked))
                             });
-                        let Some((view_only, blocked)) = listed.flatten() else {
+                        let Some((view_only, control_lost, blocked)) = listed.flatten() else {
                             log::info!("pulsar host: peer {peer} refused: its pairing was removed or hosting stopped meanwhile");
                             let _ = pulsar_core::service::send_bye_via(&sess.sender()).await;
                             return;
@@ -1155,30 +1204,21 @@ pub async fn go_online<R: Runtime>(
                             let mut control = ControlNotice::default();
                             let mut scroll_notches = ScrollNotches::default();
                             // Keys / buttons injected and still down, released when control
-                            // is revoked mid-press (the matching ups are about to be dropped).
-                            let mut held = pulsar_core::input::held::HeldInput::new();
-                            let mut was_view_only = false;
-                            while let Some(first) = in_rx.recv().await {
-                                let mut ev = first;
-                                // View-only: drop every input event of this session.
-                                if view_in.load(Ordering::Relaxed) {
-                                    if !was_view_only {
-                                        was_view_only = true;
-                                        for r in held.release() {
-                                            match r {
-                                                InputEvent::PointerButton { button, down } => {
-                                                    let _ = app_in.pulsar_video().host_pointer_button(button, down);
-                                                }
-                                                InputEvent::Key { code, down } => {
-                                                    let _ = app_in.pulsar_video().host_key(code, down);
-                                                }
-                                                _ => {}
-                                            }
-                                        }
-                                    }
-                                    continue;
+                            // is revoked mid-press or the session ends: their ups never come.
+                            let mut held = HeldInput::new();
+                            let release = |up: InputEvent| match up {
+                                InputEvent::PointerButton { button, down } => {
+                                    let _ = app_in.pulsar_video().host_pointer_button(button, down);
                                 }
-                                was_view_only = false;
+                                InputEvent::Key { code, down } => {
+                                    let _ = app_in.pulsar_video().host_key(code, down);
+                                }
+                                _ => {}
+                            };
+                            // View-only: every input event of this session is dropped there.
+                            while let Some(mut ev) =
+                                next_input(&mut in_rx, &control_lost, &view_in, &mut held, &release).await
+                            {
                                 if matches!(
                                     ev,
                                     InputEvent::PointerButton { down: true, .. } | InputEvent::Key { down: true, .. }
@@ -1592,6 +1632,7 @@ fn end_sessions(peers: &mut HashMap<u32, PeerHandle>, key: &[u8; 32]) {
         let ends = p.key.as_ref() == Some(key);
         if ends {
             p.view_only.store(true, Ordering::Relaxed);
+            p.control_lost.notify_one();
             p.kick.notify_one();
         }
         !ends
@@ -1841,6 +1882,7 @@ mod control_tests {
         PeerHandle {
             kick: Arc::new(Notify::new()),
             view_only: Arc::new(false.into()),
+            control_lost: Arc::new(Notify::new()),
             blocked: Arc::new(false.into()),
             key: key.map(|k| [k; 32]),
             peer: String::new(),
@@ -1883,6 +1925,65 @@ mod control_tests {
         assert!(peers[&2].view_only.load(Ordering::Relaxed) && !peers[&3].view_only.load(Ordering::Relaxed));
         // The blocked session itself is gone from the list already.
         assert_eq!(spread_block(&peers, &[9; 32], true), Some(vec![]));
+    }
+
+    /// Runs `next_input` until the session ends or nothing comes for a moment: the events passed
+    /// on and the ones that let go.
+    async fn drain(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<InputEvent>,
+        p: &PeerHandle,
+        held: &mut HeldInput,
+    ) -> (Vec<InputEvent>, Vec<InputEvent>) {
+        let (mut passed, ups) = (Vec::new(), Mutex::new(Vec::new()));
+        let inject = |e| ups.lock().unwrap().push(e);
+        while let Ok(Some(ev)) = tokio::time::timeout(
+            Duration::from_millis(50),
+            next_input(rx, &p.control_lost, &p.view_only, held, &inject),
+        )
+        .await
+        {
+            held.observe(&ev);
+            passed.push(ev);
+        }
+        (passed, ups.into_inner().unwrap())
+    }
+
+    #[tokio::test]
+    async fn held_input_is_let_go_when_control_or_the_session_ends() {
+        const ALT: u32 = 56;
+        const CTRL: u32 = 29;
+        let key = |code, down| InputEvent::Key { code, down };
+        let click = |down| InputEvent::PointerButton { button: 0, down };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let peers = HashMap::from([(1, peer(Some(7)))]);
+        let p = &peers[&1];
+        let mut held = HeldInput::new();
+        for ev in [key(ALT, true), key(CTRL, true), key(CTRL, false), click(true)] {
+            tx.send(ev).unwrap();
+        }
+        let (passed, ups) = drain(&mut rx, p, &mut held).await;
+        assert!(passed.len() == 4 && ups.is_empty());
+        // Blocked: at once, without waiting for the client's next event. That one is dropped.
+        set_control(&peers, Some(1), None, false);
+        assert_eq!(drain(&mut rx, p, &mut held).await, (vec![], vec![key(ALT, false), click(false)]));
+        tx.send(key(CTRL, true)).unwrap();
+        assert_eq!(drain(&mut rx, p, &mut held).await, (vec![], vec![]), "nothing held, nothing twice");
+        // Allowed again, then the client is gone with a key down.
+        set_control(&peers, Some(1), None, true);
+        tx.send(key(CTRL, true)).unwrap();
+        assert_eq!(drain(&mut rx, p, &mut held).await, (vec![key(CTRL, true)], vec![]));
+        drop(tx);
+        assert_eq!(drain(&mut rx, p, &mut held).await, (vec![], vec![key(CTRL, false)]));
+    }
+
+    #[test]
+    fn letting_go_of_meta_is_not_a_tap() {
+        let key = |code, down| InputEvent::Key { code, down };
+        let mut held = HeldInput::new();
+        held.observe(&key(56, true));
+        held.observe(&key(125, true));
+        assert_eq!(let_go(&mut held), [key(0, true), key(56, false), key(125, false)]);
+        assert!(let_go(&mut held).is_empty());
     }
 
     #[tokio::test]
