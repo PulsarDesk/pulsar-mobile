@@ -1,16 +1,20 @@
-//! Limits on password attempts against this phone as a host (`host.rs` `approval_race`).
+//! Limits on guessing the connect password of this phone as a host (`host.rs` `approval_race`).
 //!
-//! An attempt is counted BEFORE the password is checked and refunded when it was right, so
-//! sessions opened side by side share the budget. Two budgets apply:
+//! An attempt is counted BEFORE the password is checked and refunded only when it proved the
+//! connect password, so sessions opened side by side share the budget. Two budgets apply:
 //!
 //! - per source: the client's network address (IPv6: its /64), whatever relay id it uses;
-//! - for the connect password also a total over all sources. It is a standing secret a person
-//!   chose; the one-time password is random and single-use, so it stays usable when the total
-//!   is spent.
+//! - a total over all sources, since a client has some say in the address seen for it (it names
+//!   its own LAN candidates, and a device there answers our punch).
 //!
-//! Neither can shut the owner out: a client key that proved the connect password before
-//! (`trust::knows_password`) has a budget of its own, paired devices never get here, and an
-//! attempt over the budget still reaches the approval sheet.
+//! The one-time password is always checked: it is random (31^8), single-use, and an address can
+//! be shared with an attacker, who could otherwise keep the owner's one-time password from
+//! working. One PAKE attempt tests both passwords, so proving the one-time password refunds
+//! nothing: many sessions could carry the same one, each with another connect password.
+//!
+//! A client key that proved the connect password before (`trust::knows_password`) is counted
+//! apart, with a total of its own for all such keys, so strangers cannot use it up. Paired
+//! devices never get here, and an attempt over the budget still reaches the approval sheet.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
@@ -24,8 +28,6 @@ const SOURCE_MAX: u32 = 5;
 const SOURCE_WINDOW: Duration = Duration::from_secs(10 * 60);
 const TOTAL_MAX: u32 = 20;
 const TOTAL_WINDOW: Duration = Duration::from_secs(60 * 60);
-/// Most sources tracked at once; beyond it a new one gets what a spent total leaves.
-const MAX_SOURCES: usize = 4096;
 
 /// Process-wide: going offline and online again must not reset the counts.
 pub(crate) static LIMITER: LazyLock<Mutex<GuessLimiter>> = LazyLock::new(Mutex::default);
@@ -64,18 +66,6 @@ impl Window {
         now.saturating_duration_since(self.start) >= len
     }
 
-    /// Count one attempt; `false` = the budget is spent (nothing counted).
-    fn take(&mut self, max: u32, len: Duration, now: Instant) -> bool {
-        if self.expired(len, now) {
-            *self = Window { start: now, count: 0 };
-        }
-        if self.count >= max {
-            return false;
-        }
-        self.count += 1;
-        true
-    }
-
     /// Give one attempt back, unless its window is over already.
     fn refund(&mut self, start: Instant) {
         if self.start == start {
@@ -84,67 +74,54 @@ impl Window {
     }
 }
 
-/// What a counted attempt may be checked against, and what to refund if it was right.
+/// A counted attempt: what to refund if it was right.
 #[derive(Debug)]
 pub(crate) struct Attempt {
-    pub(crate) one_time: bool,
-    pub(crate) fixed: bool,
-    source: Option<(Source, Instant)>,
-    total: Option<Instant>,
+    source: Source,
+    source_start: Instant,
+    total_start: Instant,
 }
 
 #[derive(Default)]
 pub(crate) struct GuessLimiter {
+    /// Only counted attempts add an entry, so the totals bound its size.
     sources: HashMap<Source, Window>,
-    total: Option<Window>,
+    /// Strangers, known clients.
+    totals: [Option<Window>; 2],
 }
 
 impl GuessLimiter {
-    /// Count one attempt from `source`. `has_fixed` = a connect password is set (only then is
-    /// the total spent).
-    pub(crate) fn begin(&mut self, source: Source, has_fixed: bool, now: Instant) -> Attempt {
-        let mut attempt = Attempt { one_time: true, fixed: false, source: None, total: None };
-        if !self.sources.contains_key(&source) && self.sources.len() >= MAX_SOURCES {
-            self.sources.retain(|_, w| !w.expired(SOURCE_WINDOW, now));
+    /// Count one attempt at the connect password; `None` = over the budget (nothing counted,
+    /// so refused attempts do not extend the wait).
+    pub(crate) fn begin(&mut self, source: Source, now: Instant) -> Option<Attempt> {
+        self.sources.retain(|_, w| !w.expired(SOURCE_WINDOW, now));
+        let new = Window { start: now, count: 0 };
+        let total = self.totals[matches!(source, Source::Known(_)) as usize].get_or_insert(new);
+        if total.expired(TOTAL_WINDOW, now) {
+            *total = new;
         }
-        let known = matches!(source, Source::Known(_));
-        if known || self.sources.contains_key(&source) || self.sources.len() < MAX_SOURCES {
-            let w = self.sources.entry(source).or_insert(Window { start: now, count: 0 });
-            if !w.take(SOURCE_MAX, SOURCE_WINDOW, now) {
-                attempt.one_time = false;
-                return attempt;
-            }
-            attempt.source = Some((source, w.start));
-        } else {
-            return attempt;
+        if total.count >= TOTAL_MAX || self.sources.get(&source).is_some_and(|w| w.count >= SOURCE_MAX) {
+            return None;
         }
-        if has_fixed {
-            if known {
-                attempt.fixed = true;
-            } else {
-                let t = self.total.get_or_insert(Window { start: now, count: 0 });
-                attempt.fixed = t.take(TOTAL_MAX, TOTAL_WINDOW, now);
-                attempt.total = attempt.fixed.then_some(t.start);
-            }
-        }
-        attempt
+        let w = self.sources.entry(source).or_insert(new);
+        w.count += 1;
+        total.count += 1;
+        Some(Attempt { source, source_start: w.start, total_start: total.start })
     }
 
-    /// The attempt was right: it does not count.
+    /// The attempt proved the connect password: it does not count.
     pub(crate) fn refund(&mut self, attempt: &Attempt) {
-        if let Some((source, start)) = attempt.source {
-            if let Some(w) = self.sources.get_mut(&source) {
-                w.refund(start);
-            }
+        if let Some(w) = self.sources.get_mut(&attempt.source) {
+            w.refund(attempt.source_start);
         }
-        if let (Some(start), Some(t)) = (attempt.total, self.total.as_mut()) {
-            t.refund(start);
+        if let Some(t) = &mut self.totals[matches!(attempt.source, Source::Known(_)) as usize] {
+            t.refund(attempt.total_start);
         }
     }
 }
 
-/// Check a client's attempt against the host's credentials (empty = not set) within the
-/// budget of `source`. Over the budget the answer is `Credential::None`, as for a wrong one.
+/// Check a client's attempt against the host's credentials (empty = not set), the connect
+/// password only within the budget of `source`. Over it the answer is as for a wrong one.
 pub(crate) async fn verify(
     limiter: &Mutex<GuessLimiter>,
     source: Source,
@@ -157,16 +134,22 @@ pub(crate) async fn verify(
     if auth.is_empty() || (otp.is_empty() && fixed.is_empty()) {
         return Credential::None;
     }
-    let attempt = limiter.lock().unwrap().begin(source, !fixed.is_empty(), Instant::now());
-    let otp = if attempt.one_time { otp } else { "" };
-    let fixed = if attempt.fixed { fixed } else { "" };
+    let attempt = if fixed.is_empty() {
+        None
+    } else {
+        let a = limiter.lock().unwrap().begin(source, Instant::now());
+        if a.is_none() {
+            log::warn!("pulsar host: too many password attempts — not checking the connect password");
+        }
+        a
+    };
+    let fixed = if attempt.is_some() { fixed } else { "" };
     if otp.is_empty() && fixed.is_empty() {
-        log::warn!("pulsar host: too many password attempts — not checking this one");
         return Credential::None;
     }
     let cred = auth.verify(sess, otp, fixed).await;
-    if cred != Credential::None {
-        limiter.lock().unwrap().refund(&attempt);
+    if let (Credential::Fixed, Some(a)) = (cred, &attempt) {
+        limiter.lock().unwrap().refund(a);
     }
     cred
 }
@@ -200,41 +183,41 @@ mod tests {
         let a = net("192.0.2.1");
         // None of these has a result yet.
         for _ in 0..SOURCE_MAX {
-            assert!(l.begin(a, true, t).fixed);
+            assert!(l.begin(a, t).is_some());
         }
-        let over = l.begin(a, true, t);
-        assert!(!over.fixed && !over.one_time);
-        assert!(l.begin(net("192.0.2.2"), true, t).fixed);
+        assert!(l.begin(a, t).is_none());
+        assert!(l.begin(net("192.0.2.2"), t).is_some());
         // Refused attempts do not extend the wait.
-        assert!(l.begin(a, true, t + SOURCE_WINDOW).fixed);
+        assert!(l.begin(a, t + SOURCE_WINDOW).is_some());
     }
 
     #[test]
-    fn the_total_covers_the_connect_password_only() {
+    fn all_sources_share_a_total() {
         let (mut l, t) = (GuessLimiter::default(), Instant::now());
-        // Without a connect password nothing is taken from the total.
-        for i in 0..TOTAL_MAX * 2 {
-            assert!(l.begin(nth(i), false, t).one_time);
-        }
         for i in 0..TOTAL_MAX {
-            assert!(l.begin(nth(1000 + i), true, t).fixed);
+            assert!(l.begin(nth(i), t).is_some());
         }
-        let over = l.begin(nth(5000), true, t);
-        assert!(over.one_time && !over.fixed);
-        assert!(l.begin(nth(5001), true, t + TOTAL_WINDOW).fixed);
+        for i in 0..1000 {
+            assert!(l.begin(nth(100 + i), t).is_none());
+        }
+        assert_eq!(l.sources.len(), TOTAL_MAX as usize, "refused sources are not stored");
+        assert!(l.begin(nth(100), t + TOTAL_WINDOW).is_some());
+        assert_eq!(l.sources.len(), 1);
     }
 
     #[test]
-    fn a_known_client_has_its_own_budget() {
+    fn known_clients_are_counted_apart() {
         let (mut l, t) = (GuessLimiter::default(), Instant::now());
         for i in 0..=TOTAL_MAX {
-            l.begin(nth(i), true, t);
+            l.begin(nth(i), t);
         }
-        let known = Source::Known([7; 32]);
         for _ in 0..SOURCE_MAX {
-            assert!(l.begin(known, true, t).fixed);
+            assert!(l.begin(Source::Known([7; 32]), t).is_some());
         }
-        assert!(!l.begin(known, true, t).fixed);
+        assert!(l.begin(Source::Known([7; 32]), t).is_none());
+        // Many keys noted under an old password do not add up to more guesses.
+        let more = (8..100).filter(|k| l.begin(Source::Known([*k; 32]), t).is_some()).count();
+        assert_eq!(more as u32, TOTAL_MAX - SOURCE_MAX);
     }
 
     #[test]
@@ -242,32 +225,17 @@ mod tests {
         let (mut l, t) = (GuessLimiter::default(), Instant::now());
         let a = net("192.0.2.1");
         for _ in 0..TOTAL_MAX * 2 {
-            let ok = l.begin(a, true, t);
-            assert!(ok.fixed);
+            let ok = l.begin(a, t).unwrap();
             l.refund(&ok);
         }
         // A refund from an earlier window does not add to the current one.
-        let old = l.begin(a, true, t);
+        let old = l.begin(a, t).unwrap();
         let later = t + TOTAL_WINDOW;
         for _ in 0..SOURCE_MAX {
-            l.begin(a, true, later);
+            l.begin(a, later);
         }
         l.refund(&old);
-        assert!(!l.begin(a, true, later).fixed);
-    }
-
-    #[test]
-    fn the_source_table_is_bounded() {
-        let (mut l, t) = (GuessLimiter::default(), Instant::now());
-        for i in 0..MAX_SOURCES as u32 + 10 {
-            l.begin(nth(i), false, t);
-        }
-        assert_eq!(l.sources.len(), MAX_SOURCES);
-        let extra = l.begin(nth(99_999), true, t);
-        assert!(extra.one_time && !extra.fixed);
-        assert!(l.begin(Source::Known([7; 32]), true, t).fixed);
-        assert!(l.begin(nth(99_999), true, t + SOURCE_WINDOW).fixed);
-        assert_eq!(l.sources.len(), 1);
+        assert!(l.begin(a, later).is_none());
     }
 
     /// One session over loopback: the host checks `typed` for `source`.
@@ -303,13 +271,28 @@ mod tests {
             assert_eq!(attempt(&host, &l, a, "yanlis").await, Credential::None);
         }
         assert_eq!(attempt(&host, &l, a, "sezam").await, Credential::None);
-        assert_eq!(attempt(&host, &l, a, "uk66-379t").await, Credential::None);
+        // Someone behind the same address cannot take the one-time password away.
+        assert_eq!(attempt(&host, &l, a, "uk66-379t").await, Credential::OneTime);
         assert_eq!(attempt(&host, &l, Source::Known([7; 32]), "sezam").await, Credential::Fixed);
         // The total is spent: a new address keeps the one-time password only.
         for i in 0..TOTAL_MAX {
-            l.lock().unwrap().begin(nth(i), true, Instant::now());
+            l.lock().unwrap().begin(nth(i), Instant::now());
         }
         assert_eq!(attempt(&host, &l, nth(900), "sezam").await, Credential::None);
         assert_eq!(attempt(&host, &l, nth(900), "uk66-379t").await, Credential::OneTime);
+    }
+
+    /// A modified client can offer the one-time password and a guess at the connect password in
+    /// one PAKE attempt: it learns whether the guess was right, then confirms the other slot.
+    #[tokio::test]
+    async fn the_one_time_password_does_not_buy_free_guesses() {
+        let any = "127.0.0.1:0".parse().unwrap();
+        let host = Node::bind(any, any, NetworkMode::P2pOnly).await.unwrap();
+        let l = Mutex::new(GuessLimiter::default());
+        let a = net("192.0.2.1");
+        for _ in 0..SOURCE_MAX {
+            assert_eq!(attempt(&host, &l, a, "uk66-379t").await, Credential::OneTime);
+        }
+        assert_eq!(attempt(&host, &l, a, "sezam").await, Credential::None);
     }
 }

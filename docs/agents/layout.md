@@ -39,10 +39,10 @@ Part of the pulsar-mobile agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
   OTP, no approval sheet; pairing asks on the approval sheet unless the session proved a
   password; Settings → Paired devices lists / revokes) and `device_creds.json` (client: the
   host accepted our `pair_device`; Devices → ⋮ → Pair / Unpair).
-  guess_limit.rs: limits on password attempts against this phone as host (per source address,
-  plus a total for the connect password), counted before the check and refunded when right.
-  Clients that proved the connect password before (`password_clients.json`) have their own
-  limit, so strangers cannot use it up; over the limit the approval sheet still opens.
+  guess_limit.rs: limits on guessing the connect password of this phone as host (per source
+  address, plus a total), counted before the check and refunded when it was right. Clients that
+  proved it before (`password_clients.json`) are counted apart, so strangers cannot use up their
+  limit. Over the limit the one-time password and the approval sheet still work.
   pad_feed.rs: physical gamepads — Kotlin `PadInput` sends pad state over a loopback
   UDP socket (token-prefixed datagrams), forwarded to the active pane's host as
   `GamepadSlot`; neutral state on focus loss / pane change / session end; rumble back.

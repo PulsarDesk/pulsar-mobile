@@ -328,7 +328,8 @@ pub struct OnlineResult {
 ///
 /// 1. Read the client's first `Auth` message.
 /// 2. If it matches the OTP or standing connect-password → accept immediately
-///    (`guess_limit` bounds the attempts; one over the limit goes on to 3).
+///    (`guess_limit` bounds the guesses at the connect password; one over the limit goes on
+///    to 3).
 /// 3. Otherwise send `NeedPassword` (so the client prompts), emit `session-request`,
 ///    then race: UI `respond_request` **vs.** 30-second auto-deny.
 ///
@@ -374,7 +375,7 @@ async fn approval_race<R: Runtime>(
     let has_pw = first.as_ref().is_some_and(|a| !a.is_empty());
 
     let otp = host_state.otp.lock().unwrap().clone();
-    // Attempts are limited per source and in total (`guess_limit`). A client that proved the
+    // Guesses at the connect password are limited (`guess_limit`). A client that proved the
     // connect password before is counted by its key (verified by the session handshake).
     let pubkey = sess.peer_pubkey().await;
     let source = match pubkey {
