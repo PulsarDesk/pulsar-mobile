@@ -1720,6 +1720,8 @@ pub async fn connect_host<R: Runtime>(
         audio_quality,
         // Audio parity (rides the session); the feeder rebuilds lost packets from it.
         audio_fec: mos,
+        // The decoder is fixed before the stream starts: the host's error, not another codec.
+        follows_codec: false,
     };
 
     timeout(POST_AUTH_TIMEOUT, request_stream(&mut sess, &req))
