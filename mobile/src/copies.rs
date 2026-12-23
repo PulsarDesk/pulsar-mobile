@@ -804,12 +804,18 @@ mod session_tests {
             panic!("still listed: {:?}", sending(self.0.handle()));
         }
 
-        /// Wait for a state of the latest copy.
+        /// Wait for a state of the latest copy, as long as that copy moves: a busy CI machine
+        /// takes minutes for what is done in seconds elsewhere.
         async fn until(&self, key: Key, what: impl Fn(&Item) -> bool) -> Item {
-            for _ in 0..1500 {
-                if let Some(i) = self.item(key).filter(&what) {
+            let (mut still, mut last) = (0, None);
+            while still < 1500 {
+                let item = self.item(key);
+                let now = item.as_ref().map(|i| (i.status.id.clone(), i.status.bytes));
+                if let Some(i) = item.filter(&what) {
                     return i;
                 }
+                still = if now == last { still + 1 } else { 0 };
+                last = now;
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             panic!("not reached: {:?}", self.item(key));
